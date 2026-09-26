@@ -1,0 +1,55 @@
+//! PETY 微内核入口。
+//!
+//! 启动顺序：日志 -> 架构层(GDT/IDT/PIC) -> 内存(帧/页表/堆)
+//!         -> 任务子系统 -> 注册服务 -> 主循环（调度 + 服务轮询）。
+#![no_std]
+#![no_main]
+#![allow(non_snake_case)] // crate 名 PETY_kernel 由项目固定
+
+use bootloader::bootinfo::BootInfo;
+use PETY_kernel::{arch, ipc, memory, server, task, utils};
+
+/// 内核入口。bootloader 0.9 以 `&'static BootInfo` 为参数跳转到该符号，
+/// 故用 `export_name` 手工导出（edition 2024 下 `entry_point!` 宏
+/// 生成的裸 `#[no_mangle]` 无法通过编译）。
+#[unsafe(export_name = "_start")]
+pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
+    kernel_main(boot_info)
+}
+
+fn kernel_main(boot_info: &'static BootInfo) -> ! {
+    // 1. 日志设施（VGA + 串口）
+    utils::logger::init();
+    log::info!("PETY microkernel booting (x86_64, nightly-2026-04-01)");
+    log::info!("Hello World");
+
+    // 2. 架构层：GDT/TSS、IDT、PIC、开中断
+    arch::x86_64::init();
+    log::info!("arch initialized");
+
+    // 3. 内存：物理帧分配器 -> 页表 -> 内核堆
+    memory::init(boot_info);
+
+    // 4. 任务子系统
+    task::init();
+
+    // 5. 注册微内核服务，并派发为内核线程
+    server::init();
+    task::scheduler::spawn("console-server", server::console_server::service_main);
+
+    // 6. IPC 演示：内核通过 Channel 向 console 服务发送一条消息
+    let hello = ipc::channel::Message::from_bytes(0, b"Hello World (via IPC channel)");
+    let _ = server::console_server::channel().send(hello);
+
+    // 7. 微内核主循环：轮转调度 + 服务消息轮询
+    log::info!(
+        "kernel entering main loop ({} ready threads, ticks start at {})",
+        task::scheduler::ready_count(),
+        task::scheduler::ticks()
+    );
+    loop {
+        task::scheduler::poll();
+        server::console_server::poll();
+        arch::x86_64::hlt();
+    }
+}

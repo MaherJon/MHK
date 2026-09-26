@@ -1,0 +1,24 @@
+//! PETY —— 一个用 Rust 编写的 x86_64 微内核框架。
+//!
+//! 架构总览：
+//! - `arch`     ：GDT / IDT / 中断控制器等 CPU 相关设施
+//! - `memory`   ：物理帧分配、页表管理、内核堆
+//! - `sync`     ：自旋锁等同步原语
+//! - `task`     ：线程对象与轮转调度器
+//! - `ipc`      ：基于消息传递的 Channel（微内核服务间通信）
+//! - `server`   ：运行在消息循环上的服务（示例：控制台服务）
+//! - `utils`    ：日志与 panic 处理
+#![no_std]
+#![allow(non_snake_case)] // crate 名 PETY_kernel 由项目固定
+#![feature(abi_x86_interrupt)]
+#![feature(alloc_error_handler)]
+
+extern crate alloc;
+
+pub mod arch;
+pub mod ipc;
+pub mod memory;
+pub mod server;
+pub mod sync;
+pub mod task;
+pub mod utils;
