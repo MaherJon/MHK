@@ -1,21 +1,43 @@
-//! 简单的轮转（Round-Robin）调度器。
+//! 轮转调度器：基于真实上下文切换的协作式调度 + 时间片提示。
 //!
-//! 最小实现：维护就绪队列，`poll()` 完成一次轮转。
-//! TODO: 保存/恢复寄存器上下文与地址空间，实现抢占式切换
-//!       （时钟节拍已就绪，见 `tick()`）。
+//! 设计要点：
+//! - 每个线程拥有独立内核栈与 `Box<Context>`（堆地址稳定）；
+//! - **所有**调度器临界区使用 `lock_irqsave`：线程上下文持锁期间
+//!   屏蔽中断，从根上消除「持锁被中断 -> 中断处理器再取锁」的单核
+//!   死锁；中断上下文（IF 已关）调用时等价普通加锁；
+//! - 上下文切换发生在锁外：恢复方一醒来就能重新拿锁；
+//! - 时钟节拍只置 `NEED_RESCHED` 标志，真正的切换在安全点
+//!   （`check_resched`/`yield_now`/阻塞/退出）消费——中断内抢占
+//!   切换留待 TODO；
+//! - `wake()` 先于 `block_current()` 到达时记账到 `pending_wakes`，
+//!   避免「唤醒丢失」挂死。
 use alloc::collections::VecDeque;
-use core::sync::atomic::{AtomicU64, Ordering};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::arch::x86_64::context::{self, Context};
 use crate::sync::spinlock::SpinLock;
 use crate::task::thread::{Thread, ThreadId, ThreadState};
 
+/// 时间片：节拍数达到该值时提示重新调度（PIT 默认 ~18.2Hz）。
+const TIMESLICE: u64 = 5;
+
 /// 自启动以来的时钟节拍数（由定时器中断递增，无锁）。
 static TICKS: AtomicU64 = AtomicU64::new(0);
+/// 安全点消费的重调度请求。
+static NEED_RESCHED: AtomicBool = AtomicBool::new(false);
 
 struct Scheduler {
     ready: VecDeque<Thread>,
+    running: Option<Thread>,
+    /// 阻塞等待事件的线程（由 `wake` 唤醒）。
+    blocked: Vec<Thread>,
+    /// 已退出、待回收的线程（下次调度时释放其栈与上下文）。
+    dying: Option<Thread>,
+    /// 唤醒先于阻塞到达的记账（防「唤醒丢失」）。
+    pending_wakes: Vec<ThreadId>,
     next_id: u64,
-    /// 已完成的调度轮转次数。
+    /// 已完成的上下文切换次数。
     switches: u64,
 }
 
@@ -23,6 +45,10 @@ impl Scheduler {
     const fn new() -> Self {
         Scheduler {
             ready: VecDeque::new(),
+            running: None,
+            blocked: Vec::new(),
+            dying: None,
+            pending_wakes: Vec::new(),
             next_id: 1,
             switches: 0,
         }
@@ -31,38 +57,195 @@ impl Scheduler {
 
 static SCHEDULER: SpinLock<Scheduler> = SpinLock::new(Scheduler::new());
 
+/// 内核主循环（bootstrap）被切换出去时的保存位置。
+/// `running == None` 表示 CPU 当前逻辑上处于 bootstrap。
+static mut BOOTSTRAP_CONTEXT: Context = Context { rsp: 0 };
+/// 退出线程不保存现场，切换时写入该占位上下文。
+static mut SCRATCH_CONTEXT: Context = Context { rsp: 0 };
+
 /// 派生一个新内核线程并加入就绪队列。
 pub fn spawn(name: &'static str, entry: fn()) -> ThreadId {
-    let mut s = SCHEDULER.lock();
-    let id = ThreadId(s.next_id);
-    s.next_id += 1;
-    s.ready.push_back(Thread::new(id, name, entry));
-    log::info!("thread spawned: {name} (id {})", id.0);
+    let id = {
+        let mut s = SCHEDULER.lock_irqsave();
+        let id = ThreadId(s.next_id);
+        s.next_id += 1;
+        id
+    };
+    // 栈分配（可能触发堆扩容）放在锁外
+    let thread = Thread::new_kernel(id, name, entry);
+    SCHEDULER.lock_irqsave().ready.push_back(thread);
+    log::info!("thread spawned: {name} (id {}, stack {} KiB)", id.0, 16);
     id
 }
 
-/// 时钟节拍回调（定时器中断上下文调用，保持无锁以避免中断死锁）。
+/// 时钟节拍回调（定时器中断上下文调用，保持无锁）。
 pub fn tick() {
-    TICKS.fetch_add(1, Ordering::Relaxed);
-    // TODO: 当前线程时间片耗尽 -> 触发抢占式上下文切换
+    let t = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    if t % TIMESLICE == 0 {
+        NEED_RESCHED.store(true, Ordering::Release);
+    }
 }
 
-/// 主循环中调用的协作式调度：把队头线程转回队尾，完成一次轮转。
-/// TODO: 切换地址空间与栈指针，真正跳转到线程入口执行。
-pub fn poll() {
-    let mut s = SCHEDULER.lock();
-    if let Some(mut t) = s.ready.pop_front() {
-        t.state = ThreadState::Running;
-        // TODO: 在这里执行上下文切换，运行 t.entry
-        t.state = ThreadState::Ready;
-        s.ready.push_back(t);
+/// 主循环等安全点调用的重调度入口：消费 `NEED_RESCHED`。
+pub fn check_resched() {
+    if NEED_RESCHED.swap(false, Ordering::AcqRel) {
+        schedule();
+    }
+}
+
+/// 协作式让出：当前执行流回就绪队列，切换到下一个就绪线程。
+pub fn yield_now() {
+    schedule();
+}
+
+/// 调度核心：选下一个就绪线程并执行上下文切换。
+///
+/// `running == None` 表示调用方是内核主循环（bootstrap），
+/// 其现场保存在 [`BOOTSTRAP_CONTEXT`]。
+pub fn schedule() {
+    let old_ctx: *mut Context;
+    let new_ctx: *const Context;
+    {
+        let mut s = SCHEDULER.lock_irqsave();
+        // 回收上一个退出线程的栈与上下文（此刻必然站在别的栈上）
+        s.dying = None;
+
+        if s.ready.is_empty() {
+            // 无可运行线程：继续当前执行流（bootstrap 空转或线程直行）
+            return;
+        }
+
+        let mut next = s.ready.pop_front().expect("ready queue not empty");
+        old_ctx = match s.running.take() {
+            Some(mut current) => {
+                current.state = ThreadState::Ready;
+                let ctx = &mut *current.context as *mut Context;
+                s.ready.push_back(current);
+                ctx
+            }
+            None => &raw mut BOOTSTRAP_CONTEXT,
+        };
+        let nctx = &*next.context as *const Context;
+        next.state = ThreadState::Running;
+        s.running = Some(next);
+        s.switches += 1;
+        new_ctx = nctx;
+    } // 锁已释放、中断标志已恢复：恢复方一醒来即可重新加锁
+
+    NEED_RESCHED.store(false, Ordering::Relaxed);
+    // SAFETY: 两个上下文均有效且堆地址稳定；锁已在作用域末释放
+    unsafe { context::switch(old_ctx, new_ctx) };
+}
+
+/// 挂起当前线程等待事件（由 [`wake`] 唤醒后从切换点恢复）。
+pub fn block_current() {
+    let old_ctx: *mut Context;
+    let new_ctx: *const Context;
+    {
+        let mut s = SCHEDULER.lock_irqsave();
+
+        // 唤醒先于阻塞到达：直接消费记账，不真正挂起
+        let current_id = s.running.as_ref().expect("block_current outside thread").id;
+        if let Some(pos) = s.pending_wakes.iter().position(|&i| i == current_id) {
+            s.pending_wakes.remove(pos);
+            drop(s);
+            return;
+        }
+
+        let mut current = s.running.take().expect("block_current outside thread");
+        current.state = ThreadState::Blocked;
+        old_ctx = &mut *current.context as *mut Context;
+        s.blocked.push(current);
+
+        if let Some(mut next) = s.ready.pop_front() {
+            let nctx = &*next.context as *const Context;
+            next.state = ThreadState::Running;
+            s.running = Some(next);
+            new_ctx = nctx;
+        } else {
+            // 无就绪线程：切回内核主循环（bootstrap 空转）
+            s.running = None;
+            new_ctx = &raw const BOOTSTRAP_CONTEXT;
+        }
         s.switches += 1;
     }
+    // SAFETY: 同 schedule()；被唤醒后从本函数的调用点继续
+    unsafe { context::switch(old_ctx, new_ctx) };
+}
+
+/// 唤醒一个阻塞线程（线程上下文与中断上下文均可安全调用）。
+pub fn wake(id: ThreadId) {
+    {
+        let mut s = SCHEDULER.lock_irqsave();
+        if let Some(pos) = s.blocked.iter().position(|t| t.id == id) {
+            let mut t = s.blocked.remove(pos);
+            t.state = ThreadState::Ready;
+            s.ready.push_back(t);
+        } else if !s.pending_wakes.contains(&id) {
+            // 目标尚未挂起：记账，待其 block_current 时消费
+            s.pending_wakes.push(id);
+        }
+    }
+    NEED_RESCHED.store(true, Ordering::Release);
+}
+
+/// 结束当前线程：现场不再保存，栈与上下文由下一次调度回收。
+pub fn thread_exit() -> ! {
+    let new_ctx: *const Context;
+    {
+        let mut s = SCHEDULER.lock_irqsave();
+        // 回收上一个退出者
+        s.dying = None;
+
+        let mut current = s
+            .running
+            .take()
+            .expect("thread_exit called outside thread context");
+        current.state = ThreadState::Terminated;
+        s.dying = Some(current);
+
+        if let Some(mut next) = s.ready.pop_front() {
+            let nctx = &*next.context as *const Context;
+            next.state = ThreadState::Running;
+            s.running = Some(next);
+            new_ctx = nctx;
+        } else {
+            // 无就绪线程：切回 bootstrap；dying 留待其下次 schedule() 回收
+            s.running = None;
+            new_ctx = &raw const BOOTSTRAP_CONTEXT;
+        }
+        s.switches += 1;
+    }
+    // SAFETY: 不保存现场（SCRATCH 占位）；本线程的栈从此废弃，
+    // 由下一次 schedule()/thread_exit() 开头的 dying 回收释放
+    unsafe { context::switch(&raw mut SCRATCH_CONTEXT, new_ctx) };
+    // 切换后执行流已落在被恢复线程的栈上，永远到不了这里
+    unreachable!("thread_exit: must not return to a dying thread")
+}
+
+/// 当前正在执行的线程入口（trampoline 首次运行时查询）。
+pub fn current_entry() -> fn() {
+    let s = SCHEDULER.lock_irqsave();
+    s.running
+        .as_ref()
+        .expect("current_entry: no running thread")
+        .entry
+}
+
+/// 当前线程标识；bootstrap（内核主循环）返回 `ThreadId(0)`。
+pub fn current_id() -> ThreadId {
+    let s = SCHEDULER.lock_irqsave();
+    s.running.as_ref().map_or(ThreadId(0), |t| t.id)
 }
 
 /// 就绪线程数（统计用）。
 pub fn ready_count() -> usize {
-    SCHEDULER.lock().ready.len()
+    SCHEDULER.lock_irqsave().ready.len()
+}
+
+/// 累计上下文切换次数（统计用）。
+pub fn switch_count() -> u64 {
+    SCHEDULER.lock_irqsave().switches
 }
 
 /// 累计时钟节拍数。

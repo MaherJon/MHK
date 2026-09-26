@@ -1,7 +1,8 @@
 //! PETY 微内核入口。
 //!
 //! 启动顺序：日志 -> 架构层(GDT/IDT/PIC) -> 内存(帧/页表/堆)
-//!         -> 任务子系统 -> 注册服务 -> 主循环（调度 + 服务轮询）。
+//!         -> 任务子系统 -> 注册服务为内核线程 -> IPC 演示
+//!         -> 主循环（idle：按需调度 + 低功耗等待）。
 #![no_std]
 #![no_main]
 #![allow(non_snake_case)] // crate 名 PETY_kernel 由项目固定
@@ -33,23 +34,27 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // 4. 任务子系统
     task::init();
 
-    // 5. 注册微内核服务，并派发为内核线程
+    // 5. 注册微内核服务，并派发为独立内核线程（真实上下文切换）
     server::init();
-    task::scheduler::spawn("console-server", server::console_server::service_main);
+    let console_thread =
+        task::scheduler::spawn("console-server", server::console_server::service_main);
+    server::console_server::set_thread(console_thread);
 
     // 6. IPC 演示：内核通过 Channel 向 console 服务发送一条消息
     let hello = ipc::channel::Message::from_bytes(0, b"Hello World (via IPC channel)");
-    let _ = server::console_server::channel().send(hello);
+    server::console_server::channel().send(hello);
 
-    // 7. 微内核主循环：轮转调度 + 服务消息轮询
+    // bootstrap 让出 CPU，立即调度服务线程消费消息
+    task::scheduler::yield_now();
+
+    // 7. 微内核主循环（idle 线程）：按需调度 + 低功耗等待
     log::info!(
-        "kernel entering main loop ({} ready threads, ticks start at {})",
-        task::scheduler::ready_count(),
+        "kernel entering main loop (switches {}, ticks {})",
+        task::scheduler::switch_count(),
         task::scheduler::ticks()
     );
     loop {
-        task::scheduler::poll();
-        server::console_server::poll();
+        task::scheduler::check_resched();
         arch::x86_64::hlt();
     }
 }

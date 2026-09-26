@@ -1,4 +1,5 @@
-//! x86_64 架构支持：GDT、IDT、中断控制器。
+//! x86_64 架构支持：GDT、IDT、中断控制器、上下文切换。
+pub mod context;
 pub mod gdt;
 pub mod idt;
 pub mod interrupts;

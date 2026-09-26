@@ -1,6 +1,7 @@
 //! 内核日志：同时输出到 VGA 文本缓冲与 16550 串口。
 use core::cell::UnsafeCell;
 use core::fmt::{self, Write};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use log::{Level, LevelFilter, Metadata, Record};
 use spin::{Mutex, Once};
@@ -167,6 +168,14 @@ fn serial() -> &'static Mutex<SerialPort> {
 
 struct KernelLogger;
 
+/// 因输出锁不可用而被丢弃的日志条数（诊断用）。
+static DROPPED_LOGS: AtomicU64 = AtomicU64::new(0);
+
+/// 因输出锁不可用而丢弃的日志条数。
+pub fn dropped_logs() -> u64 {
+    DROPPED_LOGS.load(Ordering::Relaxed)
+}
+
 impl log::Log for KernelLogger {
     fn enabled(&self, metadata: &Metadata) -> bool {
         metadata.level() <= Level::Trace
@@ -176,11 +185,18 @@ impl log::Log for KernelLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        // 先写串口（对调试最有用），再写 VGA
-        let mut port = serial().lock();
+        // 防死锁：任一输出锁不可用（如 panic 路径已持有）则直接丢弃本条。
+        // 中断处理器在自旋等锁时，单核下被中断的持有者永远无法恢复。
+        let Some(mut port) = serial().try_lock() else {
+            DROPPED_LOGS.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
         let _ = write!(port, "[{:<5}] {}\r\n", record.level(), record.args());
         drop(port);
-        let mut writer = vga().lock();
+        let Some(mut writer) = vga().try_lock() else {
+            DROPPED_LOGS.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
         let _ = write!(writer, "[{:<5}] {}\n", record.level(), record.args());
     }
 
@@ -192,18 +208,16 @@ pub fn init() {
     let _ = log::set_logger(&KernelLogger).map(|()| log::set_max_level(LevelFilter::Info));
 }
 
-/// panic 路径的尽力输出：串口优先，再写 VGA（红底白字）。
+/// panic 路径的尽力输出：**不取任何锁**，直接构造独立的输出器。
 ///
-/// TODO: 防止在持有日志锁时 panic 导致的自旋死锁。
+/// 单核下若 panic 发生在日志锁被持有时，自旋等锁会永久挂死；直接写端口/显存最多与残留输出交错，可接受。
 pub fn panic_print(info: &core::panic::PanicInfo<'_>) {
-    {
-        let mut port = serial().lock();
-        let _ = write!(port, "\n!!! PANIC !!!\n{info}\r\n");
-    }
-    {
-        let mut writer = vga().lock();
-        writer.color_code = ColorCode::new(Color::White, Color::Red);
-        writer.write_byte(b'\n');
-        let _ = write!(writer, "PANIC: {info}\n");
-    }
+    let mut port = unsafe { SerialPort::new(0x3F8) };
+    let _ = write!(port, "\n!!! PANIC !!!\n{info}\r\n");
+
+    // SAFETY: 0xb8000 是 VGA 文本缓冲，bootloader 已将其恒等映射
+    let mut writer = unsafe { VgaWriter::new() };
+    writer.color_code = ColorCode::new(Color::White, Color::Red);
+    writer.write_byte(b'\n');
+    let _ = write!(writer, "PANIC: {info}\n");
 }
