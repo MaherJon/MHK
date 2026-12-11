@@ -1,10 +1,10 @@
 //! 全局描述符表（GDT）与任务状态段（TSS）。
 use spin::Once;
-use x86_64::instructions::segmentation::{Segment, CS, DS, ES, SS};
+use x86_64::VirtAddr;
+use x86_64::instructions::segmentation::{CS, DS, ES, SS, Segment};
 use x86_64::instructions::tables::load_tss;
 use x86_64::structures::gdt::{Descriptor, GlobalDescriptorTable, SegmentSelector};
 use x86_64::structures::tss::TaskStateSegment;
-use x86_64::VirtAddr;
 
 /// 双重故障处理使用的 IST（中断栈表）槽位。
 pub const DOUBLE_FAULT_IST_INDEX: u16 = 0;

@@ -18,14 +18,14 @@ static SERVER_THREAD: Once<ThreadId> = Once::new();
 /// 注册控制台服务。
 pub fn init() {
     CONSOLE_CHANNEL.call_once(|| Channel::new(CHANNEL_NAME, CHANNEL_CAPACITY));
-    log::info!(
-        "console-server registered (channel `{CHANNEL_NAME}`, capacity {CHANNEL_CAPACITY})"
-    );
+    log::info!("console-server registered (channel `{CHANNEL_NAME}`, capacity {CHANNEL_CAPACITY})");
 }
 
 /// 服务的公共端点：其它任务通过它发送请求。
 pub fn channel() -> &'static Channel {
-    CONSOLE_CHANNEL.get().expect("console server not initialized")
+    CONSOLE_CHANNEL
+        .get()
+        .expect("console server not initialized")
 }
 
 /// 记录服务线程标识（内核在 spawn 之后调用）。

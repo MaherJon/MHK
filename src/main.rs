@@ -1,14 +1,14 @@
-//! PETY 微内核入口。
+//! MHK（MAHE Kernel）微内核入口。
 //!
 //! 启动顺序：日志 -> 架构层(GDT/IDT/PIC) -> 内存(帧/页表/堆)
 //!         -> 任务子系统 -> 注册服务为内核线程 -> IPC 演示
 //!         -> 主循环（idle：按需调度 + 低功耗等待）。
 #![no_std]
 #![no_main]
-#![allow(non_snake_case)] // crate 名 PETY_kernel 由项目固定
+#![allow(non_snake_case)] // crate 名 MHK_kernel 由项目固定
 
+use MHK_kernel::{arch, ipc, memory, server, task, utils};
 use bootloader::bootinfo::BootInfo;
-use PETY_kernel::{arch, ipc, memory, server, task, utils};
 
 /// 内核入口。bootloader 0.9 以 `&'static BootInfo` 为参数跳转到该符号，
 /// 故用 `export_name` 手工导出（edition 2024 下 `entry_point!` 宏
@@ -21,7 +21,7 @@ pub extern "C" fn _start(boot_info: &'static BootInfo) -> ! {
 fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // 1. 日志设施（VGA + 串口）
     utils::logger::init();
-    log::info!("PETY microkernel booting (x86_64, nightly-2026-04-01)");
+    log::info!("MHK microkernel booting (x86_64, nightly-2026-04-01)");
     log::info!("Hello World");
 
     // 2. 架构层：GDT/TSS、IDT、PIC、开中断

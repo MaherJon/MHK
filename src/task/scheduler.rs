@@ -81,7 +81,7 @@ pub fn spawn(name: &'static str, entry: fn()) -> ThreadId {
 /// 时钟节拍回调（定时器中断上下文调用，保持无锁）。
 pub fn tick() {
     let t = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
-    if t % TIMESLICE == 0 {
+    if t.is_multiple_of(TIMESLICE) {
         NEED_RESCHED.store(true, Ordering::Release);
     }
 }

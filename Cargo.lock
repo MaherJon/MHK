@@ -3,7 +3,7 @@
 version = 4
 
 [[package]]
-name = "PETY_kernel"
+name = "MHK_kernel"
 version = "0.1.0"
 dependencies = [
  "bootloader",

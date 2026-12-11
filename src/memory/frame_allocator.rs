@@ -78,7 +78,12 @@ impl BitmapFrameAllocator {
     /// 全局帧号 -> 物理帧。
     fn frame_of(&self, index: usize) -> Option<PhysFrame<Size4KiB>> {
         let mut base = 0usize;
-        for region in self.regions.iter().take(self.region_count).filter_map(|r| r.as_ref()) {
+        for region in self
+            .regions
+            .iter()
+            .take(self.region_count)
+            .filter_map(|r| r.as_ref())
+        {
             let frames = region.frames as usize;
             if index < base + frames {
                 let offset = (index - base) as u64;
@@ -95,7 +100,12 @@ impl BitmapFrameAllocator {
     fn index_of(&self, frame: PhysFrame<Size4KiB>) -> Option<usize> {
         let addr = frame.start_address().as_u64();
         let mut base = 0usize;
-        for region in self.regions.iter().take(self.region_count).filter_map(|r| r.as_ref()) {
+        for region in self
+            .regions
+            .iter()
+            .take(self.region_count)
+            .filter_map(|r| r.as_ref())
+        {
             let start = region.start.as_u64();
             let end = start + region.frames * Size4KiB::SIZE;
             if addr >= start && addr < end {

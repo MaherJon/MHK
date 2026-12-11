@@ -4,11 +4,11 @@
 //! 上限 [`HEAP_MAX_SIZE`]（虚拟地址区间在启动时一次性预留）。
 use core::sync::atomic::{AtomicUsize, Ordering};
 use linked_list_allocator::LockedHeap;
+use x86_64::VirtAddr;
 use x86_64::structures::paging::mapper::MapToError;
 use x86_64::structures::paging::{Mapper, Page, PageSize, PageTableFlags, Size4KiB};
-use x86_64::VirtAddr;
 
-use crate::memory::frame_allocator::{alloc_frame, GlobalFrameAlloc};
+use crate::memory::frame_allocator::{GlobalFrameAlloc, alloc_frame};
 use crate::memory::paging;
 
 /// 内核堆起始虚拟地址（选一段不与内核/物理映射冲突的区域）。
@@ -28,12 +28,10 @@ static ALLOCATOR: LockedHeap = LockedHeap::empty();
 ///
 /// 两个偏移都必须页对齐（调用方保证）。
 fn map_range(start_off: usize, end_off: usize) -> Result<(), MapToError<Size4KiB>> {
-    let start_page = Page::<Size4KiB>::containing_address(VirtAddr::new(
-        (HEAP_START + start_off) as u64,
-    ));
-    let end_page = Page::<Size4KiB>::containing_address(VirtAddr::new(
-        (HEAP_START + end_off - 1) as u64,
-    ));
+    let start_page =
+        Page::<Size4KiB>::containing_address(VirtAddr::new((HEAP_START + start_off) as u64));
+    let end_page =
+        Page::<Size4KiB>::containing_address(VirtAddr::new((HEAP_START + end_off - 1) as u64));
 
     paging::with_mapper(|mapper| -> Result<(), MapToError<Size4KiB>> {
         for page in Page::<Size4KiB>::range_inclusive(start_page, end_page) {
@@ -52,7 +50,10 @@ pub fn init() -> Result<(), MapToError<Size4KiB>> {
     // SAFETY: [HEAP_START, HEAP_START + HEAP_SIZE) 已映射且专用于堆
     unsafe { ALLOCATOR.lock().init(HEAP_START as *mut u8, HEAP_SIZE) };
     MAPPED_END.store(HEAP_SIZE, Ordering::Relaxed);
-    log::info!("kernel heap initialized ({} KiB @ {HEAP_START:#x})", HEAP_SIZE / 1024);
+    log::info!(
+        "kernel heap initialized ({} KiB @ {HEAP_START:#x})",
+        HEAP_SIZE / 1024
+    );
     Ok(())
 }
 
@@ -79,7 +80,11 @@ pub fn grow(bytes: usize) -> Option<usize> {
     // 紧跟在原堆区间之后，符合 Heap::extend 的前置条件
     unsafe { ALLOCATOR.lock().extend(new - old) };
     MAPPED_END.store(new, Ordering::Relaxed);
-    log::info!("kernel heap grown: {} KiB -> {} KiB", old / 1024, new / 1024);
+    log::info!(
+        "kernel heap grown: {} KiB -> {} KiB",
+        old / 1024,
+        new / 1024
+    );
     Some(new)
 }
 

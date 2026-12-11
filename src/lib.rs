@@ -1,4 +1,4 @@
-//! PETY —— 一个用 Rust 编写的 x86_64 微内核框架。
+//! MHK（MAHE Kernel）—— 一个用 Rust 编写的 x86_64 微内核框架。
 //!
 //! 架构总览：
 //! - `arch`     ：GDT / IDT / 中断控制器等 CPU 相关设施
@@ -9,7 +9,7 @@
 //! - `server`   ：运行在消息循环上的服务（示例：控制台服务）
 //! - `utils`    ：日志与 panic 处理
 #![no_std]
-#![allow(non_snake_case)] // crate 名 PETY_kernel 由项目固定
+#![allow(non_snake_case)] // crate 名 MHK_kernel 由项目固定
 #![feature(abi_x86_interrupt)]
 #![feature(alloc_error_handler)]
 

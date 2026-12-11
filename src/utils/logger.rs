@@ -197,7 +197,7 @@ impl log::Log for KernelLogger {
             DROPPED_LOGS.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        let _ = write!(writer, "[{:<5}] {}\n", record.level(), record.args());
+        let _ = writeln!(writer, "[{:<5}] {}", record.level(), record.args());
     }
 
     fn flush(&self) {}
@@ -219,5 +219,5 @@ pub fn panic_print(info: &core::panic::PanicInfo<'_>) {
     let mut writer = unsafe { VgaWriter::new() };
     writer.color_code = ColorCode::new(Color::White, Color::Red);
     writer.write_byte(b'\n');
-    let _ = write!(writer, "PANIC: {info}\n");
+    let _ = writeln!(writer, "PANIC: {info}");
 }

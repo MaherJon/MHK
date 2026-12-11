@@ -69,8 +69,7 @@ impl Thread {
         if crate::memory::heap::free() < STACK_SIZE + 1024 {
             crate::memory::heap::grow(STACK_SIZE);
         }
-        let mut stack = Vec::with_capacity(STACK_SIZE + 16);
-        stack.resize(STACK_SIZE + 16, 0);
+        let stack = alloc::vec![0u8; STACK_SIZE + 16];
 
         let base = stack.as_ptr() as u64;
         // 注意：必须以 base+STACK_SIZE（而非 +总长）对齐——否则当 base+总长
