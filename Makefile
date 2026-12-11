@@ -3,7 +3,7 @@
 
 TARGET   := x86_64-blog_os.json
 
-.PHONY: all check build release run debug selftest fmt lint clean
+.PHONY: all check build release run debug selftest ipc-selftest fmt lint clean
 
 all: build
 
@@ -30,6 +30,10 @@ debug:
 ## 抢占自检：两个从不主动让出的忙循环线程（见 src/task/selftest.rs）
 selftest:
 	cargo run --features preempt-selftest
+
+## IPC/同步自检：注册表、阻塞通道、超时、睡眠式 Mutex、零拷贝（见 src/ipc/selftest.rs）
+ipc-selftest:
+	cargo run --features ipc-selftest
 
 ## 格式检查
 fmt:

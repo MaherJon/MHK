@@ -41,7 +41,9 @@ unsafe fn active_level_4_table(physical_memory_offset: VirtAddr) -> &'static mut
 }
 
 /// 物理地址 -> 全量映射区的虚拟地址（未初始化或越界时返回 None）。
-fn phys_to_virt(phys: PhysAddr) -> Option<VirtAddr> {
+///
+/// 供需要直接读写某一物理帧的子系统（如 IPC 共享帧块）使用。
+pub fn phys_to_virt(phys: PhysAddr) -> Option<VirtAddr> {
     let offset = PHYS_OFFSET.load(Ordering::Relaxed);
     if offset == 0 {
         return None;

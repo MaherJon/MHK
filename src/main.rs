@@ -40,16 +40,29 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         task::scheduler::spawn("console-server", server::console_server::service_main);
     server::console_server::set_thread(console_thread);
 
-    // 6. IPC 演示：内核通过 Channel 向 console 服务发送一条消息
-    let hello = ipc::channel::Message::from_bytes(0, b"Hello World (via IPC channel)");
-    server::console_server::channel().send(hello);
+    // 6. IPC 演示：内核按名字连接 console 通道并发送一条消息
+    let console = ipc::registry::connect("console", ipc::registry::Rights::SEND)
+        .expect("console channel not registered");
+    console.send_from_current(b"Hello World (via IPC channel)");
+
+    // 6.1 零拷贝演示：4 KiB 载荷只投递共享帧句柄，收发双方共用同一块内存
+    if let Some(mut buf) = ipc::shared::SharedBuf::new(ipc::shared::BLOCK_SIZE) {
+        const BANNER: &[u8] = b"zero-copy payload: 4 KiB shared frame, no bytes copied";
+        if let Some(slice) = buf.as_mut_slice() {
+            let n = BANNER.len();
+            slice[..n].copy_from_slice(BANNER);
+        }
+        console.send(ipc::channel::Message::from_shared(0, buf));
+    }
 
     // bootstrap 让出 CPU，立即调度服务线程消费消息
     task::scheduler::yield_now();
 
-    // 6.5 抢占自检（可选特性）：两个纯忙循环线程，验证时钟中断内切换
+    // 6.5 自检（可选特性）：中断内抢占 / IPC 与同步原语
     #[cfg(feature = "preempt-selftest")]
     task::selftest::spawn_spinners();
+    #[cfg(feature = "ipc-selftest")]
+    ipc::selftest::run();
 
     // 7. 微内核主循环（idle 线程）：按需调度 + 低功耗等待
     log::info!(

@@ -7,6 +7,8 @@ edition = "2024"
 default = []
 # 启动两个忙循环线程，验证时钟中断内的抢占切换（见 src/task/selftest.rs）
 preempt-selftest = []
+# 验证 P2 的 IPC/同步能力：注册表、阻塞通道、超时、睡眠式 Mutex（见 src/ipc/selftest.rs）
+ipc-selftest = []
 
 [dependencies]
 bootloader = { version = "0.9.35", features = ["map_physical_memory"] }

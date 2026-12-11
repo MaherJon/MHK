@@ -13,7 +13,9 @@
 //!   由 `iretq` 交还原执行流，普通让出的线程以 IF=1 恢复，不会把
 //!   关中断状态“漏”给下一个线程；
 //! - `wake()` 先于 `block_current()` 到达时记账到 `pending_wakes`，
-//!   避免「唤醒丢失」挂死。
+//!   避免「唤醒丢失」挂死；
+//! - 定时等待由 `sleepers` 睡眠队列实现：线程在 `block_current` 之前
+//!   登记截止节拍，时钟中断在 `tick` 里把到期的线程搬回就绪队列。
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -31,6 +33,13 @@ static TICKS: AtomicU64 = AtomicU64::new(0);
 /// 安全点消费的重调度请求。
 static NEED_RESCHED: AtomicBool = AtomicBool::new(false);
 
+/// 睡眠登记：`id` 线程在 `deadline` 节拍到期时被时钟唤醒。
+#[derive(Debug, Clone, Copy)]
+struct Sleeper {
+    id: ThreadId,
+    deadline: u64,
+}
+
 struct Scheduler {
     ready: VecDeque<Thread>,
     running: Option<Thread>,
@@ -41,6 +50,8 @@ struct Scheduler {
     graveyard: Vec<Thread>,
     /// 唤醒先于阻塞到达的记账（防「唤醒丢失」）。
     pending_wakes: Vec<ThreadId>,
+    /// 定时等待登记（按截止节拍唤醒，见 [`sleep_until`]）。
+    sleepers: Vec<Sleeper>,
     next_id: u64,
     /// 已完成的上下文切换次数。
     switches: u64,
@@ -54,6 +65,7 @@ impl Scheduler {
             blocked: Vec::new(),
             graveyard: Vec::new(),
             pending_wakes: Vec::new(),
+            sleepers: Vec::new(),
             next_id: 1,
             switches: 0,
         }
@@ -83,11 +95,71 @@ pub fn spawn(name: &'static str, entry: fn()) -> ThreadId {
     id
 }
 
-/// 时钟节拍回调（定时器中断上下文调用，保持无锁）。
+/// 时钟节拍回调（定时器中断上下文调用）。
+///
+/// 这里会取调度器锁：安全的前提是调度器**所有**临界区都用
+/// `lock_irqsave`——持锁期间中断已屏蔽，时钟中断无法打断持锁者，
+/// 因此单核下不存在「中断等在自旋锁上」的死锁。
 pub fn tick() {
     let t = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
     if t.is_multiple_of(TIMESLICE) {
         NEED_RESCHED.store(true, Ordering::Release);
+    }
+    // 到期的定时等待者需要立刻回到就绪队列（否则要等到下一个时间片）
+    if expire_sleepers(t) > 0 {
+        NEED_RESCHED.store(true, Ordering::Release);
+    }
+}
+
+/// 把到期的睡眠者搬回就绪队列，返回到期数量。
+///
+/// 运行在时钟中断内：只做队列搬运，不释放内存；唯一可能的分配是
+/// `ready.push_back` 扩容（与键盘中断路径的 `wake` 同级风险）。
+fn expire_sleepers(now: u64) -> usize {
+    let mut s = SCHEDULER.lock_irqsave();
+    let mut expired = 0;
+    let mut i = 0;
+    while i < s.sleepers.len() {
+        if s.sleepers[i].deadline > now {
+            i += 1;
+            continue;
+        }
+        let id = s.sleepers.swap_remove(i).id;
+        if let Some(pos) = s.blocked.iter().position(|t| t.id == id) {
+            let mut t = s.blocked.remove(pos);
+            t.state = ThreadState::Ready;
+            s.ready.push_back(t);
+            expired += 1;
+        } else if !s.pending_wakes.contains(&id) {
+            // 到期早于真正挂起（登记与 block_current 之间）：记账，避免丢唤醒
+            s.pending_wakes.push(id);
+            expired += 1;
+        }
+    }
+    expired
+}
+
+/// 为当前线程登记「最多睡到 `deadline` 节拍」。
+///
+/// 只登记、不切换：定时等待通常还有别的唤醒源（如通道等待队列），
+/// 调用方把两者都登记好再 [`block_current`]，任一先到都由
+/// `pending_wakes` 记账，因此不会丢唤醒。
+pub fn sleep_until(deadline: u64) {
+    let mut s = SCHEDULER.lock_irqsave();
+    if let Some(current) = s.running.as_ref() {
+        let me = current.id;
+        // 同一线程只保留一条登记（重复调用以最新截止时间为准）
+        s.sleepers.retain(|x| x.id != me);
+        s.sleepers.push(Sleeper { id: me, deadline });
+    }
+}
+
+/// 撤销当前线程的睡眠登记（提前拿到事件时调用，重复调用无副作用）。
+pub fn cancel_sleep() {
+    let mut s = SCHEDULER.lock_irqsave();
+    let me = s.running.as_ref().map(|t| t.id);
+    if let Some(me) = me {
+        s.sleepers.retain(|x| x.id != me);
     }
 }
 
