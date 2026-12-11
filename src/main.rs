@@ -47,6 +47,10 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // bootstrap 让出 CPU，立即调度服务线程消费消息
     task::scheduler::yield_now();
 
+    // 6.5 抢占自检（可选特性）：两个纯忙循环线程，验证时钟中断内切换
+    #[cfg(feature = "preempt-selftest")]
+    task::selftest::spawn_spinners();
+
     // 7. 微内核主循环（idle 线程）：按需调度 + 低功耗等待
     log::info!(
         "kernel entering main loop (switches {}, ticks {})",

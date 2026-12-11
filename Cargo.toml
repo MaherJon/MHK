@@ -3,6 +3,11 @@ name = "MHK_kernel"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = []
+# 启动两个忙循环线程，验证时钟中断内的抢占切换（见 src/task/selftest.rs）
+preempt-selftest = []
+
 [dependencies]
 bootloader = { version = "0.9.35", features = ["map_physical_memory"] }
 x86_64 = "0.14.7"

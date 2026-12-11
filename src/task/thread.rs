@@ -57,13 +57,14 @@ impl Thread {
     /// ```text
     /// base                 stack 底（Vec 起始地址）
     /// ...
-    /// T-48 .. T            6 个清零槽位（r15,r14,r13,r12,rbx,rbp）
-    /// T .. T+8             trampoline 地址（ret 的跳转目标）
+    /// T-56 .. T-8          6 个清零槽位（r15,r14,r13,r12,rbx,rbp）
+    /// T-8  .. T            RFLAGS（0x202：保留位 + IF，线程以开中断启动）
+    /// T    .. T+8          trampoline 地址（ret 的跳转目标）
     /// T = align_down(base + STACK_SIZE, 16)   16 字节对齐
     /// ```
-    /// 初始 `context.rsp = T - 48`：switch_context 恢复后先 pop 六个
-    /// 寄存器，再 `ret` 到 trampoline，此时 rsp = T+8 ≡ 8 (mod 16)，
-    /// 满足函数入口的栈对齐约定。
+    /// 初始 `context.rsp = T - 56`：switch_context 恢复后先 pop 六个
+    /// 寄存器、`popfq` 恢复标志，再 `ret` 到 trampoline，此时
+    /// rsp = T+8 ≡ 8 (mod 16)，满足函数入口的栈对齐约定。
     pub fn new_kernel(id: ThreadId, name: &'static str, entry: fn()) -> Self {
         // 堆余量不足时先扩容，避免栈分配触发 alloc error panic
         if crate::memory::heap::free() < STACK_SIZE + 1024 {
@@ -74,14 +75,15 @@ impl Thread {
         let base = stack.as_ptr() as u64;
         // 注意：必须以 base+STACK_SIZE（而非 +总长）对齐——否则当 base+总长
         // 恰好 16 对齐时，T 会落在 Vec 末尾之外，写 [T] 即堆越界。
-        // 顶部多分配的 16 字节余量保证 [T, T+8) 恒在分配区间内。
+        // 顶部多分配的 16 字节余量保证 [T-8, T+8) 恒在分配区间内。
         let top_aligned = (base + STACK_SIZE as u64) & !0xF;
 
         let trampoline: extern "C" fn() -> ! = thread_trampoline;
-        // SAFETY: [top_aligned, top_aligned+8) 严格位于栈分配区间内
+        // SAFETY: [top_aligned-8, top_aligned+8) 严格位于栈分配区间内
         //（top_aligned <= base + STACK_SIZE <= base + 总长 - 16），
         // 且此内存尚未投入执行
         unsafe {
+            core::ptr::write((top_aligned - 8) as *mut u64, 0x202);
             core::ptr::write(top_aligned as *mut u64, trampoline as usize as u64);
         }
 
@@ -91,7 +93,7 @@ impl Thread {
             state: ThreadState::Ready,
             entry,
             context: Box::new(Context {
-                rsp: top_aligned - 48,
+                rsp: top_aligned - 56,
             }),
             stack,
         }

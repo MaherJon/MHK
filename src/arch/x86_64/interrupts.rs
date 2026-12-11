@@ -7,6 +7,7 @@ use spin::{Mutex, Once};
 use x86_64::instructions::port::Port;
 use x86_64::structures::idt::InterruptStackFrame;
 
+use crate::sync::spinlock::SpinLock;
 use crate::task;
 
 pub const PIC_1_OFFSET: u8 = 32;
@@ -42,10 +43,13 @@ pub fn init() {
 
 pub extern "x86-interrupt" fn timer_handler(_stack_frame: InterruptStackFrame) {
     task::scheduler::tick();
+    // 先发 EOI 再切换：被切走的执行流可能很久不回到本处理器，
+    // 若 EOI 滞后，PIC 不再投递时钟中断，系统会永久失去抢占。
     unsafe {
         PICS.lock()
             .notify_end_of_interrupt(InterruptIndex::Timer.as_u8());
     }
+    task::scheduler::preempt();
 }
 
 // ---------------------------------------------------------------------------
@@ -56,13 +60,16 @@ pub extern "x86-interrupt" fn timer_handler(_stack_frame: InterruptStackFrame) {
 const KEY_QUEUE_CAP: usize = 64;
 
 static KEYBOARD: Once<Mutex<Keyboard<layouts::Us104Key, ScancodeSet1>>> = Once::new();
-static KEY_QUEUE: Mutex<VecDeque<char>> = Mutex::new(VecDeque::new());
+/// 按键队列。线程侧（服务消费）与中断侧（驱动投递）共享，
+/// 必须以 `lock_irqsave` 加锁：否则线程持锁时被时钟中断抢占，
+/// 键盘中断会在被打断者无法运行的情况下自旋等同一把锁（单核死锁）。
+static KEY_QUEUE: SpinLock<VecDeque<char>> = SpinLock::new(VecDeque::new());
 /// 因队列满而被丢弃的按键数（诊断用）。
 static DROPPED_KEYS: AtomicU64 = AtomicU64::new(0);
 
 /// 取出一个已解码按键；无按键时返回 None。
 pub fn take_key() -> Option<char> {
-    KEY_QUEUE.lock().pop_front()
+    KEY_QUEUE.lock_irqsave().pop_front()
 }
 
 /// 因队列满丢弃的按键数（诊断用）。
@@ -89,26 +96,29 @@ pub extern "x86-interrupt" fn keyboard_handler(_stack_frame: InterruptStackFrame
         drop(kb); // 释放键盘锁后再拿按键队列锁，避免嵌套持锁
         let ch = match key {
             DecodedKey::Unicode(c) => c,
-            DecodedKey::RawKey(_) => return finish_keyboard_eoi(),
+            DecodedKey::RawKey(_) => return finish_keyboard_irq(),
         };
         {
-            let mut queue = KEY_QUEUE.lock();
+            let mut queue = KEY_QUEUE.lock_irqsave();
             if queue.len() >= KEY_QUEUE_CAP {
                 DROPPED_KEYS.fetch_add(1, Ordering::Relaxed);
-                return finish_keyboard_eoi();
+                return finish_keyboard_irq();
             }
             queue.push_back(ch);
         }
         // 唤醒控制台服务线程消费新按键
         crate::server::console_server::wake_server();
     }
-    finish_keyboard_eoi();
+    finish_keyboard_irq();
 }
 
-/// 键盘中断收尾：向 PIC 发送 EOI。
-fn finish_keyboard_eoi() {
+/// 键盘中断收尾：先向 PIC 发送 EOI，再在中断上下文触发一次抢占
+/// （按键通常伴随 `wake_server`，让被唤醒的服务线程立即运行，
+/// 而不必等到下一个时钟节拍的安全点）。
+fn finish_keyboard_irq() {
     unsafe {
         PICS.lock()
             .notify_end_of_interrupt(InterruptIndex::Keyboard.as_u8());
     }
+    task::scheduler::preempt();
 }

@@ -3,7 +3,7 @@
 
 TARGET   := x86_64-blog_os.json
 
-.PHONY: all check build release run debug fmt lint clean
+.PHONY: all check build release run debug selftest fmt lint clean
 
 all: build
 
@@ -26,6 +26,10 @@ run:
 ## 带 GDB 服务端启动（另开终端用 gdb 连 :1234）
 debug:
 	cargo run -- -s -S
+
+## 抢占自检：两个从不主动让出的忙循环线程（见 src/task/selftest.rs）
+selftest:
+	cargo run --features preempt-selftest
 
 ## 格式检查
 fmt:
