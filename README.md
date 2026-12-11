@@ -88,3 +88,7 @@ x86_64-blog_os.json   目标规格（no_std、软浮点、关闭 redzone）
 - [x] **P2b 零拷贝**：共享帧块 + 引用计数句柄式消息（大载荷不复制字节）
 - [ ] **P3 用户态**：ring3 段与 SYSCALL、ELF + ramdisk、进程对象、console 服务下沉
 - [ ] **P4 可观测/生态**：帧缓冲终端、init/shell、QEMU 集成测试与基准
+
+## 许可证
+
+本项目以 GNU General Public License v3.0（GPL-3.0-only）授权，详见 [LICENSE](LICENSE)。
