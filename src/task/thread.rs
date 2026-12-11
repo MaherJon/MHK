@@ -1,6 +1,7 @@
 //! 内核线程对象：独立内核栈 + 保存的 CPU 上下文。
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use x86_64::VirtAddr;
 
 use crate::arch::x86_64::context::Context;
 
@@ -37,6 +38,8 @@ pub struct Thread {
     pub entry: fn(),
     /// 保存的 CPU 上下文（switch_context 的保存/恢复目标）。
     pub context: Box<Context>,
+    /// 内核栈顶（16 字节对齐），ring3 陷入时作为 TSS.RSP0。
+    stack_top: u64,
     /// 独立内核栈（持有所有权，线程退出后由调度器回收）。
     stack: Vec<u8>,
 }
@@ -95,8 +98,14 @@ impl Thread {
             context: Box::new(Context {
                 rsp: top_aligned - 56,
             }),
+            stack_top: top_aligned,
             stack,
         }
+    }
+
+    /// 内核栈顶（16 字节对齐）。
+    pub fn stack_top(&self) -> VirtAddr {
+        VirtAddr::new(self.stack_top)
     }
 
     /// 内核栈大小（诊断用）。

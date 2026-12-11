@@ -65,7 +65,7 @@ x86_64-blog_os.json   目标规格（no_std、软浮点、关闭 redzone）
 
 - [x] **P0 工程基线**：可复现构建、Makefile、CI、品牌统一为 MHK
 - [x] **P1a 中断内抢占**：时钟/键盘中断收尾处切换，`Context` 保存 RFLAGS 保证 IF 状态正确
-- [ ] **P1b 调度收尾**：线程回收队列、每线程内核栈 + TSS `RSP0`
+- [x] **P1b 调度收尾**：退出线程回收队列（锁外释放、关中断贯穿登记与切换）、每线程内核栈顶写入 TSS `RSP0`
 - [ ] **P2 IPC/同步**：通用等待队列、睡眠式 Mutex、通道命名注册表与超时、零拷贝
 - [ ] **P3 用户态**：ring3 段与 SYSCALL、ELF + ramdisk、进程对象、console 服务下沉
 - [ ] **P4 可观测/生态**：帧缓冲终端、init/shell、QEMU 集成测试与基准

@@ -59,6 +59,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     );
     loop {
         task::scheduler::check_resched();
+        task::scheduler::reclaim_dead();
         arch::x86_64::hlt();
     }
 }

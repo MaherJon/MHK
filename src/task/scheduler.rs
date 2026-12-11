@@ -17,6 +17,7 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use x86_64::instructions::interrupts;
 
 use crate::arch::x86_64::context::{self, Context};
 use crate::sync::spinlock::SpinLock;
@@ -35,8 +36,9 @@ struct Scheduler {
     running: Option<Thread>,
     /// 阻塞等待事件的线程（由 `wake` 唤醒）。
     blocked: Vec<Thread>,
-    /// 已退出、待回收的线程（下次调度时释放其栈与上下文）。
-    dying: Option<Thread>,
+    /// 已退出、待回收的线程。栈的释放在锁外、且只在开中断的
+    /// 线程上下文进行（见 [`reclaim_dead`]）。
+    graveyard: Vec<Thread>,
     /// 唤醒先于阻塞到达的记账（防「唤醒丢失」）。
     pending_wakes: Vec<ThreadId>,
     next_id: u64,
@@ -50,7 +52,7 @@ impl Scheduler {
             ready: VecDeque::new(),
             running: None,
             blocked: Vec::new(),
-            dying: None,
+            graveyard: Vec::new(),
             pending_wakes: Vec::new(),
             next_id: 1,
             switches: 0,
@@ -111,17 +113,49 @@ pub fn yield_now() {
     schedule();
 }
 
+/// 回收已退出线程的栈与上下文。
+///
+/// 只在**开中断的线程上下文**（含 bootstrap）调用：释放 `Vec<u8>` 会取
+/// 堆锁，若在关中断的中断上下文执行，而堆锁恰被某个已被抢占的线程持有，
+/// 单核会永久自旋。中断上下文直接跳过，留给下一个安全点。
+///
+/// 安全性还依赖 [`thread_exit`] 在「登记退出 -> 切换完成」期间保持关中断：
+/// 否则别的上下文会在 CPU 仍站在退出线程栈上时把它释放掉。
+pub fn reclaim_dead() {
+    if !interrupts::are_enabled() {
+        return;
+    }
+    let garbage: Vec<Thread> = {
+        let mut s = SCHEDULER.lock_irqsave();
+        core::mem::take(&mut s.graveyard)
+    };
+    if !garbage.is_empty() {
+        log::debug!("reclaimed {} exited thread(s)", garbage.len());
+        drop(garbage); // 锁外、开中断状态：堆锁竞争可被调度化解
+    }
+}
+
+/// 为即将恢复的线程准备上下文指针，并把 TSS.RSP0 指向其内核栈顶。
+///
+/// RSP0 是 ring3 -> ring0 陷入时 CPU 自动加载的栈；当前全部线程在 ring0
+/// 运行、暂不依赖它，但按线程维护可为用户态迁移铺路。
+fn prepare(next: &Thread) -> *const Context {
+    crate::arch::x86_64::gdt::set_privilege_stack(next.stack_top());
+    &*next.context as *const Context
+}
+
 /// 调度核心：选下一个就绪线程并执行上下文切换。
 ///
 /// `running == None` 表示调用方是内核主循环（bootstrap），
 /// 其现场保存在 [`BOOTSTRAP_CONTEXT`]。
 pub fn schedule() {
+    // 先回收已退出线程（此刻必然站在别的栈上）；中断上下文自动跳过
+    reclaim_dead();
+
     let old_ctx: *mut Context;
     let new_ctx: *const Context;
     {
         let mut s = SCHEDULER.lock_irqsave();
-        // 回收上一个退出线程的栈与上下文（此刻必然站在别的栈上）
-        s.dying = None;
 
         if s.ready.is_empty() {
             // 无可运行线程：继续当前执行流（bootstrap 空转或线程直行）
@@ -138,7 +172,7 @@ pub fn schedule() {
             }
             None => &raw mut BOOTSTRAP_CONTEXT,
         };
-        let nctx = &*next.context as *const Context;
+        let nctx = prepare(&next);
         next.state = ThreadState::Running;
         s.running = Some(next);
         s.switches += 1;
@@ -171,7 +205,7 @@ pub fn block_current() {
         s.blocked.push(current);
 
         if let Some(mut next) = s.ready.pop_front() {
-            let nctx = &*next.context as *const Context;
+            let nctx = prepare(&next);
             next.state = ThreadState::Running;
             s.running = Some(next);
             new_ctx = nctx;
@@ -202,35 +236,41 @@ pub fn wake(id: ThreadId) {
     NEED_RESCHED.store(true, Ordering::Release);
 }
 
-/// 结束当前线程：现场不再保存，栈与上下文由下一次调度回收。
+/// 结束当前线程：现场不再保存，栈与上下文由后续 [`reclaim_dead`] 回收。
+///
+/// 从「登记进回收队列」到「切换完成」必须保持关中断：中途若被时钟中断
+/// 抢占，另一个上下文可能在 CPU 仍站在本线程栈上时把它释放掉。
 pub fn thread_exit() -> ! {
+    if interrupts::are_enabled() {
+        interrupts::disable();
+    }
+
     let new_ctx: *const Context;
     {
-        let mut s = SCHEDULER.lock_irqsave();
-        // 回收上一个退出者
-        s.dying = None;
+        // 中断已关，普通 lock 即可（避免嵌套的 IF 保存/恢复）
+        let mut s = SCHEDULER.lock();
 
         let mut current = s
             .running
             .take()
             .expect("thread_exit called outside thread context");
         current.state = ThreadState::Terminated;
-        s.dying = Some(current);
+        s.graveyard.push(current);
 
         if let Some(mut next) = s.ready.pop_front() {
-            let nctx = &*next.context as *const Context;
+            let nctx = prepare(&next);
             next.state = ThreadState::Running;
             s.running = Some(next);
             new_ctx = nctx;
         } else {
-            // 无就绪线程：切回 bootstrap；dying 留待其下次 schedule() 回收
+            // 无就绪线程：切回 bootstrap；回收队列留待其下次调度
             s.running = None;
             new_ctx = &raw const BOOTSTRAP_CONTEXT;
         }
         s.switches += 1;
     }
-    // SAFETY: 不保存现场（SCRATCH 占位）；本线程的栈从此废弃，
-    // 由下一次 schedule()/thread_exit() 开头的 dying 回收释放
+    // SAFETY: 不保存现场（SCRATCH 占位）。切换后 CPU 已离开本线程的栈，
+    // 回收队列里的它才可被安全释放
     unsafe { context::switch(&raw mut SCRATCH_CONTEXT, new_ctx) };
     // 切换后执行流已落在被恢复线程的栈上，永远到不了这里
     unreachable!("thread_exit: must not return to a dying thread")

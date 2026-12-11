@@ -57,3 +57,21 @@ pub fn init() {
         load_tss(gdt.1.tss);
     }
 }
+
+/// 设置 TSS 的 RSP0：ring3 -> ring0 陷入时 CPU 自动加载的内核栈顶。
+///
+/// 由调度器在每次切换线程前调用，指向目标线程自己的内核栈顶。
+/// TSS 尚未建立（架构层初始化前调用）时静默忽略。
+pub fn set_privilege_stack(rsp0: VirtAddr) {
+    let Some(tss) = TSS.get() else {
+        return;
+    };
+    // SAFETY: TSS 位于 'static 的 Once 中，地址稳定；结构体为
+    // `repr(C, packed(4))`，VirtAddr 字段可能未按 8 字节对齐，
+    // 因此必须用 write_unaligned 而不是引用赋值。
+    unsafe {
+        let tss = tss as *const TaskStateSegment as *mut TaskStateSegment;
+        let field = core::ptr::addr_of_mut!((*tss).privilege_stack_table) as *mut VirtAddr;
+        field.write_unaligned(rsp0);
+    }
+}
