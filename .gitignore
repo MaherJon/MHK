@@ -1,1 +1,3 @@
 /target
+# 用户态程序包（user/）是独立 workspace，产物同样不入库
+/user/target

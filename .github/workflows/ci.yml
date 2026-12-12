@@ -24,11 +24,20 @@ jobs:
       - name: Install bootimage
         run: cargo install bootimage --version '^0.10' --locked
 
+      # 内核用 include_bytes! 内嵌 user/ 包的产物（ramdisk），
+      # 因此在任何内核构建/检查之前必须先构建用户程序
+      - name: Build user programs
+        run: cd user && cargo build --release
+
       - name: Format
-        run: cargo fmt --all -- --check
+        run: |
+          cargo fmt --all -- --check
+          cd user && cargo fmt -- --check
 
       - name: Clippy
-        run: cargo clippy --target $TARGET -- -D warnings
+        run: |
+          cargo clippy --target $TARGET -- -D warnings
+          cd user && cargo clippy --release -- -D warnings
 
       - name: Build bootable image
         run: cargo bootimage

@@ -3,6 +3,7 @@ pub mod context;
 pub mod gdt;
 pub mod idt;
 pub mod interrupts;
+pub mod usermode;
 
 /// 初始化架构层：GDT/TSS -> IDT -> PIC 并开中断。
 pub fn init() {

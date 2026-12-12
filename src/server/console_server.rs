@@ -1,12 +1,16 @@
 //! 控制台输出服务：演示微内核「服务 = 消息循环」的形态。
 //!
-//! 服务以独立内核线程运行：空闲时挂起（等待通道消息或按键），
-//! 有事件时被唤醒处理，处理完继续挂起。
-//! 通道通过命名注册表暴露：调用方只持有名字与权限，不直接拥有端点。
-//! TODO: 移入独立地址空间的用户态进程，通过系统调用陷入内核。
+//! 服务主体运行在**用户态进程**里（`user/` 包，经 ramdisk 的 ELF 装载）：
+//! 它通过 `SYS_IPC_RECV` 收消息、`SYS_KEY_READ` 取按键、`SYS_WAIT` 挂起
+//! 等待事件。内核侧只保留三件事——
+//! - [`init`]：把 "console" 名字与权限登记到 IPC 注册表；
+//! - [`set_thread`]：记住服务线程 id，供键盘中断定向唤醒；
+//! - [`wake_server`]：按键到达时叫醒服务。
+//!
+//! 这样「谁能被中断唤醒」这一特权信息留在内核，服务逻辑全部下沉。
 use spin::Once;
 
-use crate::ipc::channel::{Channel, Payload};
+use crate::ipc::channel::Channel;
 use crate::ipc::registry::{self, Rights};
 use crate::task::thread::ThreadId;
 
@@ -33,7 +37,7 @@ pub fn channel() -> &'static Channel {
     registry::lookup(CHANNEL_NAME).expect("console server not initialized")
 }
 
-/// 记录服务线程标识（内核在 spawn 之后调用）。
+/// 记录服务线程标识（内核在派发用户线程之后调用）。
 pub fn set_thread(id: ThreadId) {
     SERVER_THREAD.call_once(|| id);
 }
@@ -42,54 +46,5 @@ pub fn set_thread(id: ThreadId) {
 pub fn wake_server() {
     if let Some(id) = SERVER_THREAD.get() {
         crate::task::scheduler::wake(*id);
-    }
-}
-
-/// 服务线程入口：事件驱动消息循环。
-///
-/// 每轮先消费通道消息与键盘输入，无事可做则挂起等待
-/// （发送方 `send` 或键盘中断会唤醒本线程）。
-pub fn service_main() {
-    log::info!("[console-server] service loop started");
-    loop {
-        // 1) 消费通道消息（非阻塞）
-        while let Some(message) = channel().try_receive() {
-            match &message.payload {
-                Payload::Inline(bytes) => match core::str::from_utf8(bytes) {
-                    Ok(text) => log::info!("[console-server] {}", text),
-                    Err(_) => log::info!(
-                        "[console-server] <{} binary bytes from sender {}>",
-                        bytes.len(),
-                        message.sender
-                    ),
-                },
-                // 零拷贝载荷：只打摘要，不搬运内容（数据仍在发送方的帧里）
-                Payload::Shared(buf) => {
-                    let bytes = buf.as_slice();
-                    let preview = &bytes[..bytes.len().min(24)];
-                    match core::str::from_utf8(preview) {
-                        Ok(text) => log::info!(
-                            "[console-server] zero-copy {} bytes from sender {} @ {:#x} (`{}`)",
-                            buf.len(),
-                            message.sender,
-                            buf.addr(),
-                            text
-                        ),
-                        Err(_) => log::info!(
-                            "[console-server] zero-copy {} bytes from sender {} @ {:#x}",
-                            buf.len(),
-                            message.sender,
-                            buf.addr()
-                        ),
-                    }
-                }
-            }
-        }
-        // 2) 消费键盘输入（非阻塞）
-        while let Some(c) = crate::arch::x86_64::interrupts::take_key() {
-            log::info!("[console-server] key: {c}");
-        }
-        // 3) 无事可做：挂起，直到消息到达 / 按键唤醒
-        channel().wait_for_message();
     }
 }

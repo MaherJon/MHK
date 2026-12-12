@@ -1,5 +1,7 @@
 //! 中断描述符表（IDT）：注册 CPU 异常处理。
 use spin::Once;
+use x86_64::PrivilegeLevel;
+use x86_64::VirtAddr;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
 
 use crate::arch::x86_64::gdt;
@@ -32,6 +34,11 @@ pub fn init() {
                 .set_handler_fn(interrupts::timer_handler);
             idt[usize::from(InterruptIndex::Keyboard.as_u8())]
                 .set_handler_fn(interrupts::keyboard_handler);
+            // 系统调用入口：与硬件中断共用一个 IDT，但必须允许 ring3 主动
+            // 陷入（DPL=3）。处理桩自行保存寄存器并开中断，见 syscall 模块。
+            idt[usize::from(crate::syscall::SYSCALL_VECTOR)]
+                .set_handler_addr(VirtAddr::new(crate::syscall::entry_addr()))
+                .set_privilege_level(PrivilegeLevel::Ring3);
         }
         idt
     });

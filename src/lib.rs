@@ -5,7 +5,9 @@
 //! - `memory`   ：物理帧分配、页表管理、内核堆
 //! - `sync`     ：自旋锁等同步原语
 //! - `task`     ：线程对象与轮转调度器
+//! - `process`  ：进程对象（独立地址空间）
 //! - `ipc`      ：基于消息传递的 Channel（微内核服务间通信）
+//! - `syscall`  ：`int 0x80` 系统调用入口与分发（用户态陷入内核）
 //! - `server`   ：运行在消息循环上的服务（示例：控制台服务）
 //! - `utils`    ：日志与 panic 处理
 #![no_std]
@@ -18,7 +20,9 @@ extern crate alloc;
 pub mod arch;
 pub mod ipc;
 pub mod memory;
+pub mod process;
 pub mod server;
 pub mod sync;
+pub mod syscall;
 pub mod task;
 pub mod utils;

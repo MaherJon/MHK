@@ -15,6 +15,10 @@ static GDT: Once<(GlobalDescriptorTable, Selectors)> = Once::new();
 struct Selectors {
     code: SegmentSelector,
     data: SegmentSelector,
+    /// ring3 可执行段（DPL=3），iretq 进入用户态时装入 CS。
+    user_code: SegmentSelector,
+    /// ring3 数据段（DPL=3），进入用户态时装入 SS。
+    user_data: SegmentSelector,
     tss: SegmentSelector,
 }
 
@@ -35,14 +39,21 @@ pub fn init() {
 
     let gdt = GDT.call_once(|| {
         let mut gdt = GlobalDescriptorTable::new();
+        // 顺序固定，与 IDT/iretq 里使用的选择子编号对应：
+        // 0x08 kernel code, 0x10 kernel data, 0x18 user code,
+        // 0x20 user data, 0x28 TSS
         let code = gdt.add_entry(Descriptor::kernel_code_segment());
         let data = gdt.add_entry(Descriptor::kernel_data_segment());
+        let user_code = gdt.add_entry(Descriptor::user_code_segment());
+        let user_data = gdt.add_entry(Descriptor::user_data_segment());
         let tss_sel = gdt.add_entry(Descriptor::tss_segment(tss));
         (
             gdt,
             Selectors {
                 code,
                 data,
+                user_code,
+                user_data,
                 tss: tss_sel,
             },
         )
@@ -56,6 +67,16 @@ pub fn init() {
         SS::set_reg(gdt.1.data);
         load_tss(gdt.1.tss);
     }
+}
+
+/// 用户态代码/数据段选择子（RPL=0）。
+///
+/// 描述符本身 DPL=3，但 `add_entry` 返回的选择子 RPL 为 0；进入 ring3
+/// 前必须把低两位改成 3（见 [`crate::arch::x86_64::usermode`]），否则
+/// iretq 会因「CS.RPL < 帧内 RPL 要求」触发 #GP。
+pub fn user_selectors() -> (SegmentSelector, SegmentSelector) {
+    let (_, selectors) = GDT.get().expect("GDT not initialized");
+    (selectors.user_code, selectors.user_data)
 }
 
 /// 设置 TSS 的 RSP0：ring3 -> ring0 陷入时 CPU 自动加载的内核栈顶。

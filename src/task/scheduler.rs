@@ -20,10 +20,12 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use x86_64::instructions::interrupts;
+use x86_64::structures::paging::{PhysFrame, Size4KiB};
 
 use crate::arch::x86_64::context::{self, Context};
+use crate::memory::paging;
 use crate::sync::spinlock::SpinLock;
-use crate::task::thread::{Thread, ThreadId, ThreadState};
+use crate::task::thread::{Entry, Thread, ThreadId, ThreadState, UserEntry};
 
 /// 时间片：节拍数达到该值时提示重新调度（PIT 默认 ~18.2Hz）。
 const TIMESLICE: u64 = 5;
@@ -82,16 +84,39 @@ static mut SCRATCH_CONTEXT: Context = Context { rsp: 0 };
 
 /// 派生一个新内核线程并加入就绪队列。
 pub fn spawn(name: &'static str, entry: fn()) -> ThreadId {
-    let id = {
-        let mut s = SCHEDULER.lock_irqsave();
-        let id = ThreadId(s.next_id);
-        s.next_id += 1;
-        id
-    };
+    let id = next_thread_id();
     // 栈分配（可能触发堆扩容）放在锁外
     let thread = Thread::new_kernel(id, name, entry);
     SCHEDULER.lock_irqsave().ready.push_back(thread);
     log::info!("thread spawned: {name} (id {}, stack {} KiB)", id.0, 16);
+    id
+}
+
+/// 派生一个用户线程：首次被调度时降权到 ring3。
+///
+/// `address_space` 是所属进程的 L4 帧——调度器在切入它之前会把 CR3
+/// 换过去，因此用户程序只能看见自己进程的映射。
+pub fn spawn_user(
+    name: &'static str,
+    user: UserEntry,
+    address_space: PhysFrame<Size4KiB>,
+) -> ThreadId {
+    let id = next_thread_id();
+    let thread = Thread::new_user(id, name, user, address_space);
+    SCHEDULER.lock_irqsave().ready.push_back(thread);
+    log::info!(
+        "user thread spawned: {name} (id {}, l4 {:#x})",
+        id.0,
+        address_space.start_address().as_u64()
+    );
+    id
+}
+
+/// 分配下一个线程标识（只加不减，单调唯一）。
+fn next_thread_id() -> ThreadId {
+    let mut s = SCHEDULER.lock_irqsave();
+    let id = ThreadId(s.next_id);
+    s.next_id += 1;
     id
 }
 
@@ -207,13 +232,23 @@ pub fn reclaim_dead() {
     }
 }
 
-/// 为即将恢复的线程准备上下文指针，并把 TSS.RSP0 指向其内核栈顶。
+/// 为即将恢复的执行流准备现场：切 CR3、写 TSS.RSP0、取出上下文指针。
 ///
-/// RSP0 是 ring3 -> ring0 陷入时 CPU 自动加载的栈；当前全部线程在 ring0
-/// 运行、暂不依赖它，但按线程维护可为用户态迁移铺路。
-fn prepare(next: &Thread) -> *const Context {
-    crate::arch::x86_64::gdt::set_privilege_stack(next.stack_top());
-    &*next.context as *const Context
+/// `None` 表示切回内核主循环（bootstrap）：恢复启动地址空间，且不改写
+/// RSP0（bootstrap 不运行 ring3，不需要专门的陷入栈）。
+fn prepare(next: Option<&Thread>) -> *const Context {
+    match next {
+        Some(t) => {
+            // 先换地址空间再换栈：新地址空间同样映射了内核堆（内核栈所在）
+            paging::activate_address_space(t.address_space);
+            crate::arch::x86_64::gdt::set_privilege_stack(t.stack_top());
+            &*t.context as *const Context
+        }
+        None => {
+            paging::activate_address_space(None);
+            &raw const BOOTSTRAP_CONTEXT
+        }
+    }
 }
 
 /// 调度核心：选下一个就绪线程并执行上下文切换。
@@ -244,7 +279,7 @@ pub fn schedule() {
             }
             None => &raw mut BOOTSTRAP_CONTEXT,
         };
-        let nctx = prepare(&next);
+        let nctx = prepare(Some(&next));
         next.state = ThreadState::Running;
         s.running = Some(next);
         s.switches += 1;
@@ -277,14 +312,14 @@ pub fn block_current() {
         s.blocked.push(current);
 
         if let Some(mut next) = s.ready.pop_front() {
-            let nctx = prepare(&next);
+            let nctx = prepare(Some(&next));
             next.state = ThreadState::Running;
             s.running = Some(next);
             new_ctx = nctx;
         } else {
-            // 无就绪线程：切回内核主循环（bootstrap 空转）
+            // 无就绪线程：切回内核主循环（bootstrap 空转），并恢复内核地址空间
             s.running = None;
-            new_ctx = &raw const BOOTSTRAP_CONTEXT;
+            new_ctx = prepare(None);
         }
         s.switches += 1;
     }
@@ -330,14 +365,14 @@ pub fn thread_exit() -> ! {
         s.graveyard.push(current);
 
         if let Some(mut next) = s.ready.pop_front() {
-            let nctx = prepare(&next);
+            let nctx = prepare(Some(&next));
             next.state = ThreadState::Running;
             s.running = Some(next);
             new_ctx = nctx;
         } else {
             // 无就绪线程：切回 bootstrap；回收队列留待其下次调度
             s.running = None;
-            new_ctx = &raw const BOOTSTRAP_CONTEXT;
+            new_ctx = prepare(None);
         }
         s.switches += 1;
     }
@@ -349,7 +384,7 @@ pub fn thread_exit() -> ! {
 }
 
 /// 当前正在执行的线程入口（trampoline 首次运行时查询）。
-pub fn current_entry() -> fn() {
+pub fn current_entry() -> Entry {
     let s = SCHEDULER.lock_irqsave();
     s.running
         .as_ref()

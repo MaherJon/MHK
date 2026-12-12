@@ -7,7 +7,7 @@
 #![no_main]
 #![allow(non_snake_case)] // crate 名 MHK_kernel 由项目固定
 
-use MHK_kernel::{arch, ipc, memory, server, task, utils};
+use MHK_kernel::{arch, ipc, memory, process, server, task, utils};
 use bootloader::bootinfo::BootInfo;
 
 /// 内核入口。bootloader 0.9 以 `&'static BootInfo` 为参数跳转到该符号，
@@ -34,18 +34,28 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // 4. 任务子系统
     task::init();
 
-    // 5. 注册微内核服务，并派发为独立内核线程（真实上下文切换）
-    server::init();
-    let console_thread =
-        task::scheduler::spawn("console-server", server::console_server::service_main);
-    server::console_server::set_thread(console_thread);
+    // 4.1 进程子系统（独立地址空间，为 ring3 用户进程提供隔离）
+    process::init();
 
-    // 6. IPC 演示：内核按名字连接 console 通道并发送一条消息
+    // 5. 注册微内核服务（名字 + 权限位登进 IPC 注册表）
+    server::init();
+
+    // 6. 控制台服务：以**用户态进程**运行，镜像来自 ramdisk（user/ 包产物）
+    let (console_process, console_thread) =
+        process::spawn("console", process::ramdisk::CONSOLE_IMAGE);
+    server::console_server::set_thread(console_thread);
+    log::info!(
+        "console service running in ring3 (pid {}, image {} bytes)",
+        console_process.id.0,
+        process::ramdisk::CONSOLE_IMAGE.len()
+    );
+
+    // 6.1 IPC 演示：内核按名字连接 console 通道并发送一条消息
     let console = ipc::registry::connect("console", ipc::registry::Rights::SEND)
         .expect("console channel not registered");
     console.send_from_current(b"Hello World (via IPC channel)");
 
-    // 6.1 零拷贝演示：4 KiB 载荷只投递共享帧句柄，收发双方共用同一块内存
+    // 6.2 零拷贝演示：4 KiB 载荷只投递共享帧句柄，收发双方共用同一块内存
     if let Some(mut buf) = ipc::shared::SharedBuf::new(ipc::shared::BLOCK_SIZE) {
         const BANNER: &[u8] = b"zero-copy payload: 4 KiB shared frame, no bytes copied";
         if let Some(slice) = buf.as_mut_slice() {
@@ -55,7 +65,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         console.send(ipc::channel::Message::from_shared(0, buf));
     }
 
-    // bootstrap 让出 CPU，立即调度服务线程消费消息
+    // bootstrap 让出 CPU，立即调度用户态控制台消费消息
     task::scheduler::yield_now();
 
     // 6.5 自检（可选特性）：中断内抢占 / IPC 与同步原语

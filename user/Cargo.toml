@@ -1,0 +1,15 @@
+[package]
+name = "mhk_console"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+# 自成 workspace：用户态程序的目标三元组、链接脚本、build-std 配置
+# 与内核完全不同，不能和内核对同一个 workspace 管理。
+[workspace]
+
+[dependencies]
+
+[profile.release]
+panic = "abort"
+opt-level = 2

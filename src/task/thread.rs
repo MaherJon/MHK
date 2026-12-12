@@ -2,6 +2,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use x86_64::VirtAddr;
+use x86_64::structures::paging::{PhysFrame, Size4KiB};
 
 use crate::arch::x86_64::context::Context;
 
@@ -25,6 +26,24 @@ pub enum ThreadState {
     Terminated,
 }
 
+/// 用户态入口点（由进程加载器决定）。
+#[derive(Debug, Clone, Copy)]
+pub struct UserEntry {
+    /// 用户程序入口虚拟地址（ring3 下执行的第一条指令）。
+    pub rip: VirtAddr,
+    /// 用户栈顶（栈向下生长，取栈区末尾）。
+    pub rsp: VirtAddr,
+}
+
+/// 线程入口：决定首次被调度时是留在 ring0 还是降权到 ring3。
+#[derive(Debug, Clone, Copy)]
+pub enum Entry {
+    /// 内核线程：直接在 ring0 调用函数。
+    Kernel(fn()),
+    /// 用户线程：经 `iretq` 进入用户态，靠系统调用回到内核。
+    User(UserEntry),
+}
+
 /// 内核线程。
 ///
 /// `context` 用 `Box` 包装：线程在调度器各队列间移动时，堆上
@@ -34,10 +53,15 @@ pub struct Thread {
     pub id: ThreadId,
     pub name: &'static str,
     pub state: ThreadState,
-    /// 线程入口函数。
-    pub entry: fn(),
+    /// 线程入口（内核函数或用户态入口点）。
+    pub entry: Entry,
     /// 保存的 CPU 上下文（switch_context 的保存/恢复目标）。
     pub context: Box<Context>,
+    /// 该线程所属地址空间的 L4 帧；`None` 表示内核启动地址空间。
+    ///
+    /// 调度器切换前据此写 CR3：用户线程运行在自己的进程地址空间里，
+    /// 内核线程（含 bootstrap）留在启动地址空间。
+    pub address_space: Option<PhysFrame<Size4KiB>>,
     /// 内核栈顶（16 字节对齐），ring3 陷入时作为 TSS.RSP0。
     stack_top: u64,
     /// 独立内核栈（持有所有权，线程退出后由调度器回收）。
@@ -46,10 +70,23 @@ pub struct Thread {
 
 /// 新线程的启动跳板：调度器首次切换到该线程时，`ret` 落在这里。
 ///
-/// 从调度器查询当前线程的入口并调用；入口返回即线程结束。
+/// 按线程入口分派：内核线程直接调用函数（返回即线程结束）；用户线程
+/// 降权到 ring3——系统调用触发的中断帧会落在本线程的内核栈上（RSP0），
+/// 所以内核栈对用户线程同样是必需的。
 extern "C" fn thread_trampoline() -> ! {
-    let entry = crate::task::scheduler::current_entry();
-    entry();
+    match crate::task::scheduler::current_entry() {
+        Entry::Kernel(entry) => entry(),
+        Entry::User(user) => {
+            log::info!(
+                "[thread] dropping to ring3: rip={:#x}, rsp={:#x}",
+                user.rip.as_u64(),
+                user.rsp.as_u64()
+            );
+            // SAFETY: 进程加载器已把用户页映射进本线程的地址空间，
+            // 且 prepare() 已按本线程内核栈写好 TSS.RSP0
+            unsafe { crate::arch::x86_64::usermode::enter_user_mode(user.rip, user.rsp) };
+        }
+    }
     crate::task::scheduler::thread_exit();
 }
 
@@ -69,6 +106,27 @@ impl Thread {
     /// 寄存器、`popfq` 恢复标志，再 `ret` 到 trampoline，此时
     /// rsp = T+8 ≡ 8 (mod 16)，满足函数入口的栈对齐约定。
     pub fn new_kernel(id: ThreadId, name: &'static str, entry: fn()) -> Self {
+        Self::with_stack(id, name, Entry::Kernel(entry), None)
+    }
+
+    /// 创建用户线程：内核栈照旧分配（ring3 陷入时作 RSP0），
+    /// 首次调度时由 trampoline 降权到 `user.rip`。
+    pub fn new_user(
+        id: ThreadId,
+        name: &'static str,
+        user: UserEntry,
+        address_space: PhysFrame<Size4KiB>,
+    ) -> Self {
+        Self::with_stack(id, name, Entry::User(user), Some(address_space))
+    }
+
+    /// 分配内核栈并预置 trampoline 返回帧（两种线程共用）。
+    fn with_stack(
+        id: ThreadId,
+        name: &'static str,
+        entry: Entry,
+        address_space: Option<PhysFrame<Size4KiB>>,
+    ) -> Self {
         // 堆余量不足时先扩容，避免栈分配触发 alloc error panic
         if crate::memory::heap::free() < STACK_SIZE + 1024 {
             crate::memory::heap::grow(STACK_SIZE);
@@ -98,6 +156,7 @@ impl Thread {
             context: Box::new(Context {
                 rsp: top_aligned - 56,
             }),
+            address_space,
             stack_top: top_aligned,
             stack,
         }
