@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [master]
+    tags: ['v*']
   pull_request:
 
 env:
@@ -10,6 +11,7 @@ env:
   TARGET: x86_64-blog_os.json
 
 jobs:
+  # 构建校验 + 自动化测试 + 版本校验：发布前的全量门禁
   build:
     runs-on: ubuntu-latest
     steps:
@@ -41,3 +43,60 @@ jobs:
 
       - name: Build bootable image
         run: cargo bootimage
+
+      # 版本一致性：Cargo.toml / Cargo.lock / README(中英俄) / CHANGELOG
+      - name: Version consistency
+        run: make version-check
+
+      # tag 必须是 vX.Y.Z，且与 Cargo.toml 的版本一致（发布前置检查）
+      - name: Validate release tag
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          TAG="${GITHUB_REF_NAME}"
+          echo "tag=${TAG} version=${VERSION}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag 必须是 vX.Y.Z 形式，实际为 ${TAG}"
+            exit 1
+          fi
+          if [[ "$TAG" != "v${VERSION}" ]]; then
+            echo "::error::tag ${TAG} 与 Cargo.toml 版本 ${VERSION} 不一致"
+            exit 1
+          fi
+
+      # 集成测试与基准都在无头 QEMU 里跑：断言串口输出里的关键标记
+      - name: Install QEMU
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86
+
+      - name: Integration test (headless QEMU)
+        run: make test
+
+      - name: Benchmarks (headless QEMU, release image)
+        run: make bench
+
+  # 发布：仅 tag 触发，构建 release 镜像并归档为构建产物
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned nightly (rust-toolchain.toml)
+        run: rustup show active-toolchain
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install bootimage
+        run: cargo install bootimage --version '^0.10' --locked
+
+      - name: Build release image
+        run: make release
+
+      - name: Archive release image
+        uses: actions/upload-artifact@v4
+        with:
+          name: mhk-bootimage-${{ github.ref_name }}
+          path: target/x86_64-blog_os/release/bootimage-MHK_kernel.bin
+          if-no-files-found: error

@@ -43,9 +43,15 @@ impl<T> SpinLock<T> {
 
     /// 尝试加锁；立即返回，不等待。
     ///
-    /// 仅当锁空闲（叫号与发号一致）时通过 CAS 抢占下一个号。
+    /// 只有「无人持锁且无人排队」（发号 == 叫号）时才可能成功。ticket lock
+    /// 的叫号只在 guard 释放时前进，因此该判断等价于「锁确实空闲」——不能
+    /// 只看发号就 CAS：那样会在持锁者未释放时抢到号，导致真正的排队者
+    /// 永远等不到叫号（日志的 try_lock 与其它路径的 lock 混用时曾触发）。
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
         let now = self.now_serving.load(Ordering::Acquire);
+        if self.next_ticket.load(Ordering::Relaxed) != now {
+            return None;
+        }
         self.next_ticket
             .compare_exchange(now, now + 1, Ordering::Acquire, Ordering::Relaxed)
             .ok()
@@ -65,6 +71,31 @@ impl<T> SpinLock<T> {
         SpinLockGuardIrqSave {
             guard: core::mem::ManuallyDrop::new(self.lock()),
             irq_was_enabled,
+        }
+    }
+
+    /// 关中断尝试加锁：成功时返回 [`SpinLockGuardIrqSave`]，失败立即
+    /// 返回（并恢复原中断标志）。
+    ///
+    /// 与 [`lock_irqsave`](Self::lock_irqsave) 配对使用：若一方持锁时中断
+    /// 仍开着，被时钟中断抢占后另一方用 `lock_irqsave` 自旋（IF=0）就会
+    /// 单核死锁。日志路径的 `try_lock` 必须用这个版本。
+    pub fn try_lock_irqsave(&self) -> Option<SpinLockGuardIrqSave<'_, T>> {
+        let irq_was_enabled = interrupts::are_enabled();
+        if irq_was_enabled {
+            interrupts::disable();
+        }
+        match self.try_lock() {
+            Some(guard) => Some(SpinLockGuardIrqSave {
+                guard: core::mem::ManuallyDrop::new(guard),
+                irq_was_enabled,
+            }),
+            None => {
+                if irq_was_enabled {
+                    interrupts::enable();
+                }
+                None
+            }
         }
     }
 

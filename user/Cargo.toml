@@ -1,12 +1,26 @@
 [package]
-name = "mhk_console"
-version = "0.1.0"
+name = "mhk_user"
+version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-only"
 
 # 自成 workspace：用户态程序的目标三元组、链接脚本、build-std 配置
 # 与内核完全不同，不能和内核对同一个 workspace 管理。
 [workspace]
+
+# 同一个包里放多个用户程序：每个 binary 各自有 `_start` 与 panic handler，
+# 公共的系统调用封装在 src/lib.rs。产物名字与 ramdisk 条目一一对应。
+[[bin]]
+name = "mhk_console"
+path = "src/main.rs"
+
+[[bin]]
+name = "mhk_shell"
+path = "src/bin/shell.rs"
+
+[[bin]]
+name = "mhk_hello"
+path = "src/bin/hello.rs"
 
 [dependencies]
 

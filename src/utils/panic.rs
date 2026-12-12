@@ -8,7 +8,7 @@ use crate::arch;
 fn panic(info: &PanicInfo) -> ! {
     // 关中断，避免 panic 输出过程被中断打断
     x86_64::instructions::interrupts::disable();
-    crate::utils::logger::panic_print(info);
+    crate::utils::console::panic_print(info);
     arch::x86_64::hlt_loop()
 }
 

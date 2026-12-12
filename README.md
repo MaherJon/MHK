@@ -1,12 +1,32 @@
 # MHK（MAHE Kernel）
 
-MAHE 品牌的 x86_64 微内核，纯 Rust 实现（`no_std`）。设计目标：内核只保留
-地址空间、线程、IPC 三件事，其余能力（控制台、驱动、文件系统）以服务形式
-运行在消息循环上。
+[中文](README.md) | [English](README.en.md) | [Русский](README.ru.md)
 
-当前阶段：**用户态服务微内核**——进程拥有独立地址空间，服务以 ring3 用户进程
-运行（`int 0x80` 陷入内核），IPC 具备命名注册表、权限位、定时收发与共享帧
-零拷贝载荷，调度为**抢占式**（时钟/键盘中断收尾处完成切换）。
+> 当前版本：**0.2.0** · 许可证：GPL-3.0-only · 平台：x86_64（`no_std`，纯 Rust）
+
+MAHE 品牌的 x86_64 微内核。设计目标：内核只保留**地址空间、线程、IPC**这三件
+不可回避的事，其余能力（控制台、驱动、文件系统）以服务形式运行在消息循环上。
+
+从 0.2.0 起，内核还多了一项**内核态 agent 运行时**：agent 的调度、生命周期、
+指令执行与状态维护全部下沉到内核里完成，即使一个用户程序都不启动，agent 的
+全链路（创建 → 调度 → 执行 → 消息传递 → 阻塞/唤醒 → 终止/回收）也能独立跑完。
+
+## 功能特性
+
+- **微内核结构**：内核态只保留地址空间、线程、IPC 与 agent 运行时；控制在
+  万行量级，服务之间只通过消息通信。
+- **抢占式调度**：时钟/键盘中断收尾处完成真实上下文切换；`Context` 一并
+  保存 `RFLAGS`，不会把「关中断」状态漏给下一个线程。
+- **ring3 用户态**：`iretq` 降权进入用户态，`int 0x80` 陷入内核；每个进程一套
+  独立 L4 页表，调度器切换前改写 CR3。
+- **IPC 与同步**：有界消息通道（阻塞/定时收发）、命名注册表与权限位、
+  共享帧零拷贝载荷、睡眠式 Mutex。
+- **内核态 agent 运行时**：定长字节码 VM、agent 状态机、有界邮箱、时间片调度、
+  生命周期 API（启动/挂起/恢复/终止/回收）、累计统计。
+- **可观测性**：线性帧缓冲终端（VBE + 8x8 字体，VGA 文本回退）、串口全量日志、
+  `ps` / `agents` 控制面、无头 QEMU 集成测试、微基准。
+- **三语文档 + 发布门禁**：中/英/俄三份结构一致的 README，CI 覆盖构建、格式、
+  Clippy、集成测试、基准、版本一致性与 tag 校验。
 
 ## 架构
 
@@ -15,17 +35,83 @@ MAHE 品牌的 x86_64 微内核，纯 Rust 实现（`no_std`）。设计目标�
 | `src/arch` | GDT/TSS（含 ring3 段）、IDT 与异常、8259 PIC、上下文切换与 `iretq` 进入用户态（`global_asm`） |
 | `src/memory` | 位图物理帧分配、页表（`OffsetPageTable`）、可增长内核堆、`AddressSpace`（按指定 L4 映射用户页） |
 | `src/sync` | ticket 自旋锁（含 `lock_irqsave`）、通用等待队列、睡眠式 Mutex |
-| `src/task` | 线程对象（内核/用户两种入口）、轮转调度器、阻塞/唤醒、定时等待（睡眠队列） |
-| `src/process` | 进程对象与注册表、ELF64 加载器、ramdisk（内嵌用户程序） |
+| `src/task` | 线程对象（内核/用户两种入口）、轮转调度器、阻塞/唤醒、定时等待（睡眠队列）、微基准 |
+| `src/process` | 进程对象与注册表、ELF64 加载器、ramdisk（内嵌用户程序，按名字查找） |
 | `src/ipc` | 有界消息通道（阻塞/定时收发）、命名注册表与权限位、共享帧零拷贝载荷 |
 | `src/syscall` | `int 0x80` 汇编桩、寄存器帧、系统调用分发 |
-| `src/server` | 服务的内核侧登记（示例：console 的通道注册与中断唤醒） |
-| `src/utils` | VGA + 串口日志、panic 输出 |
-| `user/` | 独立的用户态程序包（当前：控制台服务），自成 workspace |
+| `src/agent` | **内核态 agent 运行时**：agent 对象/状态机、字节码 VM、agent 调度器、纯内核演示与基准 |
+| `src/server` | 服务的内核侧登记（示例：console 的通道注册） |
+| `src/utils` | 控制台设备层（串口 + 帧缓冲终端/VGA 回退）、VBE 模式设置、日志、panic 输出 |
+| `user/` | 独立的用户态程序包（console 服务、shell/init、hello 示例），自成 workspace |
 
-启动顺序：日志 → GDT/IDT/PIC → 帧分配/页表/堆 → 任务/进程子系统 → 服务注册
-→ 装载 ramdisk 里的用户程序并派发用户线程 → IPC 演示消息 → idle 主循环
+启动顺序：日志 → GDT/IDT/PIC → 帧分配/页表/堆 → 帧缓冲终端 → 任务/进程子系统
+→ **agent 运行时（自检 + 运行器线程）** → 服务注册 → 装载 ramdisk 里的 console
+与 shell（用户态 init）→ IPC 演示 → **内核态 agent 演示** → idle 主循环
 （`check_resched` + `hlt`）。
+
+## 内核态 agent 运行时
+
+agent 与线程的本质区别在**现场**：线程的现场是栈，agent 的现场是
+`pc + 8 个寄存器 + 邮箱`。后者天然可快照、可计数、可被内核在任意指令边界接管，
+因此「挂起、迁移、统计、销毁」都只是几十字节的结构体操作，不需要保存/恢复栈帧。
+
+| 关注点 | 实现 |
+|---|---|
+| 对象与状态机 | `src/agent/agent.rs`：`Agent`、`AgentId`、`AgentState`、`BlockKind` |
+| 指令与执行引擎 | `src/agent/vm.rs`：定长 8 字节指令、20 条指令、量子执行 |
+| 调度与生命周期 | `src/agent/sched.rs`：就绪队列、邮箱投递、运行器线程、统计 |
+| 演示与驱动 | `src/agent/demo.rs`：三段纯内核字节码 + 有界等待的驱动线程 |
+| 性能基准 | `src/agent/bench.rs`：指令吞吐与量子开销（`--features bench`） |
+
+**状态机**：
+
+```text
+Created --start--> Ready --dispatch--> Running --+-- 时间片用完 --> Ready
+                     ^                          +-- yield -------> Ready
+                     |                          +-- recv/sleep ---> Blocked
+                     |                          +-- halt ---------> Terminated
+                     |                          +-- kill ---------> Terminated
+                     +----resume----- Suspended <--suspend-- (Created/Ready/Blocked)
+                                     Blocked --send--> Ready（仅等邮箱者）
+```
+
+**指令集**（每条 8 字节：`op:8 + a:8 + b:8 + imm:32`）：
+
+| 指令 | 语义 | 指令 | 语义 |
+|---|---|---|---|
+| `nop` | 空操作 | `jmp imm` | `pc = imm` |
+| `movi a, imm` | `r[a] = imm` | `jz a, imm` | `r[a] == 0` 时跳转 |
+| `mov a, b` | `r[a] = r[b]` | `jnz a, imm` | `r[a] != 0` 时跳转 |
+| `add/sub/mul` | 算术（回绕） | `emit a` | 把 `r[a]` 输出到控制台 |
+| `and/or/xor` | 位运算 | `send a, imm` | 把 `r[a]` 发给 agent `imm` |
+| `shl/shr` | 移位 | `recv a` | `r[a] = 邮箱取一条`（空则阻塞） |
+| `yield` | 让出时间片 | `sleep imm` | 睡眠 `imm` 个时钟节拍 |
+| `halt` | 结束（退出码 = `r0`） | | |
+
+**调度与边界**：
+
+- 运行器线程（`agent-runner`）是普通内核线程，参与抢占式轮转：每执行 8 个时间片
+  主动 `yield` 一次，不会饿死用户态服务；
+- 一个时间片 32 条指令；**执行量子时不持注册表锁**，期间到达的消息先进
+  `deferred` 队列，量子结束后再投递——否则 agent 里的 `emit` 会与注册表锁嵌套；
+- 全部资源有界：最多 64 个 agent、单程序 256 条指令、邮箱 32 条（溢出丢弃并计数），
+  内核里没有不可控的内存增长来源；
+- 日志一律在锁外输出（`log_line` 在关中断时走 `try_lock`，持锁打日志可能被丢弃）。
+
+**纯内核演示**（启动即跑，不经过用户态）：
+
+```text
+[agent] runtime: kernel-space scheduler (quantum 32 instructions, 8 registers, mailbox cap 32, max 256 instructions/program)
+[agent] selftest: 14/14 checks passed
+[agent] spawned `collector` (id 3, 9 instructions, state created)
+[agent] demo started (worker#4, collector#3, pulse#5)
+[agent] collector#3 emit 14
+[agent] worker#4 halted (code 0, 16 instructions)
+[agent] demo done: 6 dispatches, 32 instructions, 5 messages (0 dropped), 2 halts, 0 faults, 1 live
+```
+
+`worker` 阻塞等消息、翻倍转发；`collector` 求和后结束；`pulse` 定时唤醒长期存活。
+演示之后仍可通过 shell 的 `agents` 命令观察内核 agent 的实时状态。
 
 ## 用户态与系统调用
 
@@ -39,13 +125,18 @@ MAHE 品牌的 x86_64 微内核，纯 Rust 实现（`no_std`）。设计目标�
 
 | 号 | 调用 | 说明 |
 |---|---|---|
-| 0 | `write(ptr, len)` | 把用户内存写到控制台（内核校验用户区间与长度上限） |
+| 0 | `write(ptr, len)` | 把用户内存写到日志（内核加 `[user]` 前缀） |
 | 1 | `exit(code)` | 结束当前线程，回到调度器 |
 | 2 | `ipc_recv(name, name_len, buf, cap)` | 从命名通道非阻塞收一条消息（载荷复制进用户缓冲区） |
-| 3 | `wait(name, name_len)` | 挂起直到通道有消息或被按键中断唤醒 |
+| 3 | `wait(name, name_len)` | 挂起直到通道有消息 |
 | 4 | `key_read()` | 非阻塞取一个已解码按键 |
 | 5 | `yield()` | 主动让出 CPU |
-
+| 6 | `wait_key()` | 挂起直到有按键到达（键盘中断唤醒） |
+| 7 | `console_write(ptr, len)` | 原样写到控制台（屏幕 + 串口，无日志前缀） |
+| 8 | `spawn(name, name_len)` | 按 ramdisk 名字启动用户程序，返回 pid |
+| 9 | `ps(buf, cap)` | 把进程列表（`pid name` 每行）写进用户缓冲区 |
+| 10 | `getpid()` | 取当前进程 pid |
+| 11 | `agents(buf, cap)` | 把内核 agent 列表写进用户缓冲区（只读控制面） |
 
 ### 同步与 IPC 约定
 
@@ -63,6 +154,9 @@ MAHE 品牌的 x86_64 微内核，纯 Rust 实现（`no_std`）。设计目标�
   `Payload::Shared`——发送方申请一块 4 KiB 物理帧、写完内容后只投递
   引用计数句柄，接收方读的是同一块内存，最后一个句柄释放时帧归还。
   共享帧块单帧一块（位图分配器不保证连续），更大载荷由调用方分块链式发送。
+- **切换纪律**：`schedule()` / `block_current()` 从取调度器锁到完成
+  `switch_context` 全程关中断——这段时间 `running` 已指向下一个线程但 CPU
+  还站在当前栈上，若被抢占会让两个线程共用一套栈。
 
 ## 快速开始
 
@@ -83,18 +177,63 @@ make run                                                    # 构建并在 QEMU 
 
 | 命令 | 作用 |
 |---|---|
-| `make user` | 构建用户态程序（`user/`，独立 workspace） |
+| `make user` | 构建用户态程序（`user/`，独立 workspace，产出 console/shell/hello） |
 | `make check` | `make user` + `cargo check`，最快的类型检查 |
 | `make build` / `make release` | 构建 debug / release 可启动镜像 |
 | `make run` | QEMU 启动 |
 | `make debug` | QEMU 以 GDB 服务端启动（`-s -S`） |
 | `make selftest` | 启动两个忙循环线程，验证中断内抢占 |
 | `make ipc-selftest` | 验证注册表/阻塞通道/超时/睡眠式 Mutex |
+| `make test` | 无头 QEMU 集成测试（注入按键、断言串口标记） |
+| `make bench` | 微基准（release 镜像）：syscall 往返、上下文切换、agent 指令吞吐 |
+| `make version-check` | 校验 Cargo/README/CHANGELOG 的版本号一致 |
 | `make fmt` / `make lint` | 格式检查 / Clippy（内核 + 用户程序） |
 
-串口日志：QEMU 下内核日志同时输出到 VGA 文本缓冲与 COM1。启动后可见用户态
-控制台打印 `[console-user] ...` 行；在 QEMU 窗口里敲键盘可看到
-`[console-user] key: x`——按键中断唤醒了 ring3 的服务线程。
+## 控制台与 shell
+
+内核用 VBE(dispi) 把显示切到 1280x800x32 的**线性帧缓冲**，再用 8x8 点阵
+字体渲染 80x50 字符网格终端（滚动、退格、清屏、按日志级别着色）。检测不到
+VBE（例如真实硬件）时自动回退到 VGA 文本模式；**串口始终有一份完整输出**，
+无头测试因此只看 COM1。
+
+启动后 ramdisk 里的两个程序依次运行：
+
+- `console`：IPC 消息循环示例，打印内核发来的消息（含 4 KiB 共享帧载荷）；
+- `shell`（用户态 init）：交互式终端，`help` / `ps` / `agents` /
+  `spawn <name>` / `echo` / `clear` / `pid`。`spawn hello` 会启动 hello 示例，
+  它的打印与退出码都会出现在串口日志里。
+
+```text
+MHK> ps
+pid name
+1 console
+2 shell
+MHK> agents
+id name state pc insns mbox
+5 pulse blocked pc=2 insns=11 mbox=0
+MHK> spawn hello
+spawned `hello` as pid 3
+[hello] started in ring3, pid 3
+```
+
+按键路径：键盘中断把解码后的字符放进队列，并唤醒在 `SYS_WAIT_KEY` 上阻塞的
+shell 线程（`pending_wakes` 保证「唤醒早于挂起」不丢事件）。
+
+## 测试与基准
+
+无头 QEMU 集成测试（`make test`）通过 monitor 注入按键驱动 shell，再断言串口
+输出：帧缓冲就绪、`int 0x80` 来自 ring3、IPC 与零拷贝载荷、agent 自检 14/14、
+agent 演示与定时唤醒、`ps`/`agents` 输出、`spawn hello` 的退出码；同时断言
+日志里不出现 `FAILED` / `[agent] fault` / `PANIC`。
+
+微基准（`make bench`，release 镜像，单位 TSC 周期，仅比较数量级；数值随机器浮动）：
+
+```text
+[bench] agent: 52 cycles per instruction (640000 instructions)
+[bench] agent dispatch: 1675 cycles per 32-instruction quantum (VM only)
+[bench] context switch: 2168 cycles per yield round trip (10000 round trips)
+[bench] syscall: 881 cycles per int 0x80 round trip (10000 calls)
+```
 
 ## 目录结构
 
@@ -102,31 +241,46 @@ make run                                                    # 构建并在 QEMU 
 src/
   arch/x86_64/   gdt.rs idt.rs interrupts.rs context.rs usermode.rs
   memory/        frame_allocator.rs paging.rs heap.rs
-  task/          thread.rs scheduler.rs selftest.rs
+  task/          thread.rs scheduler.rs selftest.rs bench.rs
   process/       mod.rs elf.rs ramdisk.rs
   ipc/           channel.rs registry.rs shared.rs selftest.rs
+  agent/         agent.rs vm.rs sched.rs demo.rs bench.rs
   sync/          spinlock.rs waitqueue.rs mutex.rs
   syscall/       mod.rs（int 0x80 桩与分发）
   server/        console_server.rs
-  utils/         logger.rs panic.rs
-user/                 用户态程序包（no_std，自成 workspace）
-  src/main.rs         控制台服务
-  user.ld             链接脚本（基址 = USER_PROGRAM_BASE）
-  x86_64-user.json    用户态目标规格
-x86_64-blog_os.json   内核目标规格（no_std、软浮点、关闭 redzone）
-.cargo/config.toml    build-std、json target、QEMU runner
+  utils/         console.rs framebuffer.rs logger.rs panic.rs
+user/                        用户态程序包（no_std，自成 workspace）
+  src/lib.rs                 公共库：系统调用封装与行缓冲
+  src/main.rs                控制台服务（IPC 消息循环）
+  src/bin/shell.rs           shell / 用户态 init
+  src/bin/hello.rs           最小示例程序
+  user.ld                    链接脚本（基址 = USER_PROGRAM_BASE）
+  x86_64-user.json           用户态目标规格
+tests/               无头 QEMU 集成测试与基准脚本
+.github/workflows/   CI（构建/格式/Clippy/集成测试/基准/版本校验/发布）
+x86_64-blog_os.json  内核目标规格（no_std、软浮点、关闭 redzone）
+.cargo/config.toml   build-std、json target、QEMU runner
 ```
+
+## 发布流程
+
+1. 同步版本号：内核与用户程序 `Cargo.toml`、三份 README 的「当前版本」、
+   `CHANGELOG.md` 的新条目；`make version-check` 校验一致性。
+2. 全量验证：`make user` → `make fmt` → `make lint` → `make test` → `make bench`
+   （可选 `make selftest` / `make ipc-selftest`）。
+3. 打 tag：`v<主>.<次>.<修订>`（如 `v0.2.0`），CI 校验 tag 与 `Cargo.toml`
+   版本一致，并构建 release 镜像归档为构建产物。
 
 ## 路线图
 
 - [x] **P0 工程基线**：可复现构建、Makefile、CI、品牌统一为 MHK
-- [x] **P1a 中断内抢占**：时钟/键盘中断收尾处切换，`Context` 保存 RFLAGS 保证 IF 状态正确
-- [x] **P1b 调度收尾**：退出线程回收队列（锁外释放、关中断贯穿登记与切换）、每线程内核栈顶写入 TSS `RSP0`
-- [x] **P2a IPC/同步**：通用等待队列、睡眠式 Mutex、通道命名注册表与权限位、定时收发
-- [x] **P2b 零拷贝**：共享帧块 + 引用计数句柄式消息（大载荷不复制字节）
-- [x] **P3 用户态**：ring3 段与 `int 0x80` 系统调用、进程对象与独立地址空间、
-  ramdisk + ELF64 加载器、控制台服务下沉到用户进程
-- [ ] **P4 可观测/生态**：帧缓冲终端、init/shell、QEMU 集成测试与基准
+- [x] **P1 抢占式调度**：中断内切换、`RFLAGS` 保存、退出线程回收、`TSS.RSP0`
+- [x] **P2 IPC/同步**：等待队列、睡眠式 Mutex、命名注册表与权限位、共享帧零拷贝
+- [x] **P3 用户态**：ring3 段与 `int 0x80`、进程与独立地址空间、ramdisk + ELF 加载
+- [x] **P4 可观测/生态**：帧缓冲终端、用户态 shell/init、无头集成测试与微基准
+- [x] **P5 能力下沉**：内核态 agent 运行时（调度/生命周期/字节码执行/状态维护）、
+  三语文档、CI 发布门禁、0.2.0 发布
+- [ ] **P6 计划**：agent 能力位与配额、进程崩溃隔离与重启、SMP 支持
 
 ## 许可证
 

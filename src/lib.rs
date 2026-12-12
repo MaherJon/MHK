@@ -9,6 +9,7 @@
 //! - `ipc`      ：基于消息传递的 Channel（微内核服务间通信）
 //! - `syscall`  ：`int 0x80` 系统调用入口与分发（用户态陷入内核）
 //! - `server`   ：运行在消息循环上的服务（示例：控制台服务）
+//! - `agent`    ：内核态 agent 运行时（调度/生命周期/字节码执行/状态维护）
 //! - `utils`    ：日志与 panic 处理
 #![no_std]
 #![allow(non_snake_case)] // crate 名 MHK_kernel 由项目固定
@@ -17,6 +18,7 @@
 
 extern crate alloc;
 
+pub mod agent;
 pub mod arch;
 pub mod ipc;
 pub mod memory;

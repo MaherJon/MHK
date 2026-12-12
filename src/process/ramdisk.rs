@@ -4,17 +4,47 @@
 //! 把它的 release 产物嵌进自己的二进制：本阶段没有文件系统，ramdisk 就是
 //! 「内核里的一段只读数据」，进程加载器直接从这段字节里解析 ELF。
 //!
+//! 名字是 [`crate::process::spawn_by_name`]（以及用户态 `spawn` 系统调用）
+//! 的查找键；shell 因此可以按名字拉起 ramdisk 里的其它程序。
+//!
 //! **构建顺序耦合**：必须先 `make user`（即 `cd user && cargo build --release`），
 //! 否则 `include_bytes!` 找不到文件、内核编译直接失败。Makefile 与 CI 都按
 //! 此顺序编排；只跑 `cargo check` 前也要先构建用户程序。
 
-/// 控制台服务镜像（`user/` 包的产物）。
+/// 控制台服务镜像（IPC 消息循环示例）。
 pub static CONSOLE_IMAGE: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/user/target/x86_64-user/release/mhk_console"
 ));
 
+/// 交互外壳镜像（用户态 init：读键盘、按名字启动其它程序）。
+pub static SHELL_IMAGE: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/user/target/x86_64-user/release/mhk_shell"
+));
+
+/// 最小示例程序镜像（启动后打印 pid 并以 0 退出）。
+pub static HELLO_IMAGE: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/user/target/x86_64-user/release/mhk_hello"
+));
+
+/// ramdisk 清单：(名字, 镜像)。
+pub static IMAGES: [(&str, &[u8]); 3] = [
+    ("console", CONSOLE_IMAGE),
+    ("shell", SHELL_IMAGE),
+    ("hello", HELLO_IMAGE),
+];
+
+/// 按名字查找镜像；返回 ramdisk 里的名字（`'static`，可作进程名）与字节。
+pub fn lookup(name: &str) -> Option<(&'static str, &'static [u8])> {
+    IMAGES
+        .iter()
+        .find(|(entry, _)| *entry == name)
+        .map(|(entry, image)| (*entry, *image))
+}
+
 /// ramdisk 内容清单：(名字, 字节数)。诊断用。
-pub fn entries() -> [(&'static str, usize); 1] {
-    [("console", CONSOLE_IMAGE.len())]
+pub fn entries() -> [(&'static str, usize); IMAGES.len()] {
+    IMAGES.map(|(name, image)| (name, image.len()))
 }

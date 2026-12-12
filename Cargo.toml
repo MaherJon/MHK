@@ -1,6 +1,6 @@
 [package]
 name = "MHK_kernel"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-only"
 
@@ -10,6 +10,8 @@ default = []
 preempt-selftest = []
 # 验证 P2 的 IPC/同步能力：注册表、阻塞通道、超时、睡眠式 Mutex（见 src/ipc/selftest.rs）
 ipc-selftest = []
+# 微基准：syscall 往返与上下文切换开销（见 src/task/bench.rs）
+bench = []
 
 [dependencies]
 bootloader = { version = "0.9.35", features = ["map_physical_memory"] }
@@ -19,6 +21,8 @@ linked_list_allocator = "0.10"
 pic8259 = "0.11"
 uart_16550 = "0.3"
 pc-keyboard = "0.7"
+# 帧缓冲终端用的 8x8 点阵字体（no_std、纯查表）
+font8x8 = { version = "0.3", default-features = false, features = ["unicode"] }
 log = { version = "0.4", default-features = false }
 
 [profile.dev]

@@ -104,6 +104,39 @@ pub fn count() -> usize {
     REGISTRY.lock_irqsave().processes.len()
 }
 
+/// 进程快照 `(pid, 名字)`，供 `ps` 系统调用与诊断使用。
+pub fn snapshot() -> Vec<(u64, &'static str)> {
+    REGISTRY
+        .lock_irqsave()
+        .processes
+        .iter()
+        .map(|p| (p.id.0, p.name))
+        .collect()
+}
+
+/// 当前线程所属的进程；bootstrap 与内核线程返回 `None`。
+///
+/// 判定依据是线程地址空间的 L4 帧：用户线程的 L4 必属于某个进程，
+/// 内核线程则没有独立地址空间。
+pub fn current() -> Option<&'static Process> {
+    let l4 = scheduler::current_address_space()?;
+    REGISTRY
+        .lock_irqsave()
+        .processes
+        .iter()
+        .copied()
+        .find(|p| p.l4_frame() == l4)
+}
+
+/// 按 ramdisk 名字启动程序；名字不存在返回 `None`。
+///
+/// 这是用户态 `spawn` 系统调用的落地实现：名字到镜像的映射留在内核，
+/// 用户程序只传名字，拿不到任意字节流去「加载」。
+pub fn spawn_by_name(name: &str) -> Option<(&'static Process, ThreadId)> {
+    let (name, image) = ramdisk::lookup(name)?;
+    Some(spawn(name, image))
+}
+
 /// 从 ELF 镜像创建进程、映射用户栈并派发用户线程。
 ///
 /// 这是「启动一个用户程序」的唯一入口：把栈的布局约定（顶端、

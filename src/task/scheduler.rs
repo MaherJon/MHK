@@ -2,10 +2,12 @@
 //!
 //! 设计要点：
 //! - 每个线程拥有独立内核栈与 `Box<Context>`（堆地址稳定）；
-//! - **所有**调度器临界区使用 `lock_irqsave`：线程上下文持锁期间
-//!   屏蔽中断，从根上消除「持锁被中断 -> 中断处理器再取锁」的单核
-//!   死锁；中断上下文（IF 已关）调用时等价普通加锁；
-//! - 上下文切换发生在锁外：恢复方一醒来就能重新拿锁；
+//! - 调度器临界区在**线程上下文**里一律「先关中断再取锁」：从根上消除
+//!   「持锁被中断 -> 中断处理器再取锁」的单核死锁；中断上下文（IF 已关）
+//!   调用时等价普通加锁；
+//! - 上下文切换发生在锁外，但**从释放锁到切换完成全程关中断**：这段时间
+//!   `running` 已指向下一个线程而 CPU 还站在当前栈上，若被抢占，抢占路径
+//!   会把当前栈的现场存进别人的 `Context`，两个线程共用一套栈；
 //! - 时钟节拍置 `NEED_RESCHED`；真正的切换发生在 [`preempt`]（时钟/
 //!   键盘中断收尾处，先发 EOI 再切换）与 [`check_resched`]（idle 等
 //!   安全点）两处，抢占因此不依赖线程主动让出；
@@ -255,17 +257,34 @@ fn prepare(next: Option<&Thread>) -> *const Context {
 ///
 /// `running == None` 表示调用方是内核主循环（bootstrap），
 /// 其现场保存在 [`BOOTSTRAP_CONTEXT`]。
+///
+/// **中断必须在「释放调度器锁」到「完成切换」之间保持关闭**：这段时间里
+/// `s.running` 已经指向下一个线程，但 CPU 还站在当前线程的栈上。若此时
+/// 被时钟中断抢占，抢占路径会把 `running` 再取一次、把当前栈的现场存进
+/// 别人的 `Context`——于是两个线程共用一套栈，返回地址指向堆里的任意
+/// 数据（表现为 `rip`/`rsp` 落在堆区间）。因此这里手工管理 IF：锁用不带
+/// `_irqsave` 的 `lock()`（IF 已由本函数关闭），切换返回后再按进入时的
+/// 状态恢复。
 pub fn schedule() {
     // 先回收已退出线程（此刻必然站在别的栈上）；中断上下文自动跳过
     reclaim_dead();
 
+    let irq_was_enabled = interrupts::are_enabled();
+    if irq_was_enabled {
+        interrupts::disable();
+    }
+
     let old_ctx: *mut Context;
     let new_ctx: *const Context;
     {
-        let mut s = SCHEDULER.lock_irqsave();
+        let mut s = SCHEDULER.lock();
 
         if s.ready.is_empty() {
             // 无可运行线程：继续当前执行流（bootstrap 空转或线程直行）
+            drop(s);
+            if irq_was_enabled {
+                interrupts::enable();
+            }
             return;
         }
 
@@ -284,25 +303,38 @@ pub fn schedule() {
         s.running = Some(next);
         s.switches += 1;
         new_ctx = nctx;
-    } // 锁已释放、中断标志已恢复：恢复方一醒来即可重新加锁
+    } // 锁已释放；IF 仍为 0，不存在「已记账但未切换」的可抢占窗口
 
     NEED_RESCHED.store(false, Ordering::Relaxed);
     // SAFETY: 两个上下文均有效且堆地址稳定；锁已在作用域末释放
     unsafe { context::switch(old_ctx, new_ctx) };
+    // 恢复点：RFLAGS 来自切出时保存的值（本函数已关中断，故为 IF=0），
+    // 按进入本函数时的状态还原，避免把「关中断」漏给调用者
+    if irq_was_enabled {
+        interrupts::enable();
+    }
 }
 
 /// 挂起当前线程等待事件（由 [`wake`] 唤醒后从切换点恢复）。
 pub fn block_current() {
+    let irq_was_enabled = interrupts::are_enabled();
+    if irq_was_enabled {
+        interrupts::disable();
+    }
+
     let old_ctx: *mut Context;
     let new_ctx: *const Context;
     {
-        let mut s = SCHEDULER.lock_irqsave();
+        let mut s = SCHEDULER.lock();
 
         // 唤醒先于阻塞到达：直接消费记账，不真正挂起
         let current_id = s.running.as_ref().expect("block_current outside thread").id;
         if let Some(pos) = s.pending_wakes.iter().position(|&i| i == current_id) {
             s.pending_wakes.remove(pos);
             drop(s);
+            if irq_was_enabled {
+                interrupts::enable();
+            }
             return;
         }
 
@@ -325,6 +357,9 @@ pub fn block_current() {
     }
     // SAFETY: 同 schedule()；被唤醒后从本函数的调用点继续
     unsafe { context::switch(old_ctx, new_ctx) };
+    if irq_was_enabled {
+        interrupts::enable();
+    }
 }
 
 /// 唤醒一个阻塞线程（线程上下文与中断上下文均可安全调用）。
@@ -396,6 +431,17 @@ pub fn current_entry() -> Entry {
 pub fn current_id() -> ThreadId {
     let s = SCHEDULER.lock_irqsave();
     s.running.as_ref().map_or(ThreadId(0), |t| t.id)
+}
+
+/// 当前线程所属地址空间的 L4 帧；bootstrap 与内核线程返回 `None`。
+///
+/// 进程子系统据此反查「当前运行的是哪个用户进程」。
+pub fn current_address_space() -> Option<PhysFrame<Size4KiB>> {
+    SCHEDULER
+        .lock_irqsave()
+        .running
+        .as_ref()
+        .and_then(|t| t.address_space)
 }
 
 /// 就绪线程数（统计用）。

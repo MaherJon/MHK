@@ -2,8 +2,9 @@
 # 依赖：rust-toolchain.toml 指定的 nightly + cargo install bootimage --version '^0.10'
 
 TARGET   := x86_64-blog_os.json
+VERSION  := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
 
-.PHONY: all user check build release run debug selftest ipc-selftest fmt lint clean
+.PHONY: all user check build release run debug selftest ipc-selftest test bench version-check fmt lint clean
 
 all: build
 
@@ -34,12 +35,50 @@ debug: user
 	cargo run -- -s -S
 
 ## 抢占自检：两个从不主动让出的忙循环线程（见 src/task/selftest.rs）
+##
+## `touch src/main.rs`：cargo 在本工程（自定义 target + build-std）下切换
+## feature 时可能误判内核为「无变更」而复用上一个产物，导致跑的不是本次
+## 指定特性对应的镜像。touch 只让本包重编，依赖与 bootloader 仍走缓存。
 selftest: user
+	touch src/main.rs
 	cargo run --features preempt-selftest
 
 ## IPC/同步自检：注册表、阻塞通道、超时、睡眠式 Mutex、零拷贝（见 src/ipc/selftest.rs）
 ipc-selftest: user
+	touch src/main.rs
 	cargo run --features ipc-selftest
+
+## 无头 QEMU 集成测试：启动内核、注入按键、断言串口输出（见 tests/integration.sh）
+test: user
+	touch src/main.rs
+	cargo bootimage
+	bash tests/integration.sh
+
+## 微基准：syscall 往返、上下文切换与 agent 指令吞吐（见 src/task/bench.rs、src/agent/bench.rs）
+##
+## 用 release 镜像测：debug 构建的边界检查与未内联会让数字失真一个数量级。
+bench: user
+	touch src/main.rs
+	cargo bootimage --release --features bench
+	bash tests/bench.sh target/x86_64-blog_os/release/bootimage-MHK_kernel.bin
+
+## 版本一致性校验：内核/用户 Cargo.toml、Cargo.lock、三份 README、CHANGELOG
+## 必须指向同一个版本号。发布 tag（vX.Y.Z）与 Cargo.toml 的比较在 CI 里做。
+version-check:
+	@echo "版本：$(VERSION)"
+	@set -e; \
+	check() { grep -q -- "$$1" "$$2" || { echo "  ✗ $$2 缺少：$$1"; exit 1; }; echo "  ✓ $$2"; }; \
+	check "^version = \"$(VERSION)\"" Cargo.toml; \
+	check "^version = \"$(VERSION)\"" user/Cargo.toml; \
+	grep -A2 '^name = "MHK_kernel"' Cargo.lock | grep -q "version = \"$(VERSION)\"" \
+		|| { echo "  ✗ Cargo.lock: MHK_kernel 不是 $(VERSION)（先跑一次 cargo check）"; exit 1; }; \
+	echo "  ✓ Cargo.lock"; \
+	grep -A2 '^name = "mhk_user"' user/Cargo.lock | grep -q "version = \"$(VERSION)\"" \
+		|| { echo "  ✗ user/Cargo.lock: mhk_user 不是 $(VERSION)"; exit 1; }; \
+	echo "  ✓ user/Cargo.lock"; \
+	for f in README.md README.en.md README.ru.md; do check "$(VERSION)" "$$f"; done; \
+	check "^## \[$(VERSION)\]" CHANGELOG.md; \
+	echo "版本一致性校验通过"
 
 ## 格式检查（内核 + 用户程序两个 workspace）
 fmt:

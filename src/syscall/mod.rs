@@ -30,6 +30,18 @@ pub const SYS_WAIT: u64 = 3;
 pub const SYS_KEY_READ: u64 = 4;
 /// 系统调用号：主动让出 CPU。
 pub const SYS_YIELD: u64 = 5;
+/// 系统调用号：挂起直到有按键到达。
+pub const SYS_WAIT_KEY: u64 = 6;
+/// 系统调用号：原样写一段用户内存到控制台（无日志前缀）。
+pub const SYS_CONSOLE_WRITE: u64 = 7;
+/// 系统调用号：按 ramdisk 名字启动用户程序，返回 pid。
+pub const SYS_SPAWN: u64 = 8;
+/// 系统调用号：把进程列表写进用户缓冲区，返回字节数。
+pub const SYS_PS: u64 = 9;
+/// 系统调用号：取当前进程 pid。
+pub const SYS_GETPID: u64 = 10;
+/// 系统调用号：把内核态 agent 列表写进用户缓冲区，返回字节数。
+pub const SYS_AGENTS: u64 = 11;
 
 /// 错误返回值（-1）。
 pub const ERR: u64 = u64::MAX;
@@ -183,6 +195,12 @@ pub unsafe extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
         SYS_WAIT => sys_wait(frame.rdi, frame.rsi),
         SYS_KEY_READ => sys_key_read(),
         SYS_YIELD => sys_yield(),
+        SYS_WAIT_KEY => sys_wait_key(),
+        SYS_CONSOLE_WRITE => sys_console_write(frame.rdi, frame.rsi),
+        SYS_SPAWN => sys_spawn(frame.rdi, frame.rsi),
+        SYS_PS => sys_ps(frame.rdi, frame.rsi),
+        SYS_GETPID => sys_getpid(),
+        SYS_AGENTS => sys_agents(frame.rdi, frame.rsi),
         nr => {
             log::warn!("[syscall] unknown syscall {nr} from rip {:#x}", frame.rip);
             ERR
@@ -264,6 +282,89 @@ fn sys_key_read() -> u64 {
 fn sys_yield() -> u64 {
     scheduler::yield_now();
     0
+}
+
+/// `wait_key()`：挂起直到有按键到达（键盘中断唤醒）。
+fn sys_wait_key() -> u64 {
+    crate::arch::x86_64::interrupts::wait_for_key();
+    0
+}
+
+/// `console_write(ptr, len)`：把用户内存原样写到控制台（屏幕 + 串口）。
+///
+/// 与 [`SYS_WRITE`] 的区别是不加 `[user]` 日志前缀、不逐行记日志：
+/// shell 的提示符、回显与命令输出用它，屏幕与串口内容保持一致。
+fn sys_console_write(ptr: u64, len: u64) -> u64 {
+    // SAFETY: 当前地址空间即调用方地址空间；范围已按用户区间校验
+    let Some(bytes) = (unsafe { user_slice(ptr, len, MAX_BUFFER) }) else {
+        return ERR;
+    };
+    crate::utils::console::write_raw(bytes);
+    len
+}
+
+/// `spawn(name_ptr, name_len)`：按 ramdisk 名字启动用户程序，返回 pid。
+///
+/// 名字到镜像的映射留在内核：用户态只能点名 ramdisk 里已有的程序，
+/// 不能提交任意字节流让内核加载。
+fn sys_spawn(name_ptr: u64, name_len: u64) -> u64 {
+    let Some(name) = user_name(name_ptr, name_len) else {
+        log::warn!("[syscall] spawn: bad program name {name_ptr:#x}+{name_len}");
+        return ERR;
+    };
+    match crate::process::spawn_by_name(name) {
+        Some((process, _)) => process.id.0,
+        None => {
+            log::warn!("[syscall] spawn: no ramdisk entry named `{name}`");
+            ERR
+        }
+    }
+}
+
+/// `ps(buf, cap)`：把进程列表（`pid name` 每行一条）写进用户缓冲区。
+fn sys_ps(buf: u64, cap: u64) -> u64 {
+    if cap == 0 || cap > MAX_BUFFER {
+        return ERR;
+    }
+    // SAFETY: 当前地址空间即调用方地址空间；范围已按用户区间校验
+    let Some(dst) = (unsafe { user_slice_mut(buf, cap) }) else {
+        log::warn!("[syscall] ps: bad userspace buffer {buf:#x} cap {cap}");
+        return ERR;
+    };
+    let mut out = alloc::string::String::new();
+    out.push_str("pid name\n");
+    for (pid, name) in crate::process::snapshot() {
+        // 写入 String 不会失败；容量只受进程数量影响
+        let _ = core::fmt::Write::write_fmt(&mut out, format_args!("{pid} {name}\n"));
+    }
+    let n = out.len().min(dst.len());
+    dst[..n].copy_from_slice(&out.as_bytes()[..n]);
+    n as u64
+}
+
+/// `getpid()`：当前进程 pid；内核线程调用返回 [`ERR`]。
+fn sys_getpid() -> u64 {
+    crate::process::current().map_or(ERR, |process| process.id.0)
+}
+
+/// `agents(buf, cap)`：把内核态 agent 列表写进用户缓冲区。
+///
+/// 这是 agent 运行时的**只读控制面**：用户态只能看见状态，不能创建、
+/// 挂起或杀死内核 agent——能力下沉之后，控制面自然只剩观察。
+fn sys_agents(buf: u64, cap: u64) -> u64 {
+    if cap == 0 || cap > MAX_BUFFER {
+        return ERR;
+    }
+    // SAFETY: 当前地址空间即调用方地址空间；范围已按用户区间校验
+    let Some(dst) = (unsafe { user_slice_mut(buf, cap) }) else {
+        log::warn!("[syscall] agents: bad userspace buffer {buf:#x} cap {cap}");
+        return ERR;
+    };
+    let mut out = alloc::string::String::new();
+    crate::agent::list_text(&mut out);
+    let n = out.len().min(dst.len());
+    dst[..n].copy_from_slice(&out.as_bytes()[..n]);
+    n as u64
 }
 
 /// `exit(code)`：结束当前线程，不再返回用户态。

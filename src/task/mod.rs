@@ -1,4 +1,6 @@
 //! 任务子系统：线程对象与调度器。
+#[cfg(feature = "bench")]
+pub mod bench;
 pub mod scheduler;
 #[cfg(feature = "preempt-selftest")]
 pub mod selftest;
