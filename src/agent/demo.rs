@@ -9,7 +9,7 @@
 //! 三个 agent 分工：
 //! - `worker`   ：阻塞等邮箱；收到数值就翻倍，转发给 `collector`；收到 0 退出。
 //! - `collector`：收两条消息求和并输出，然后结束（演示正常终止）。
-//! - `pulse`    ：定时睡眠后自增并输出，长期存活（演示定时唤醒与状态快照）。
+//! - `pulse`    ：定时睡眠后自增，前几次输出；之后静默但继续定时唤醒（不刷屏）。
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -26,6 +26,8 @@ static COLLECTOR: AtomicU64 = AtomicU64::new(0);
 
 /// `pulse` 的输出周期（时钟节拍，18.2Hz 下约 3 秒）。
 const PULSE_PERIOD: u32 = 54;
+/// `pulse` 启动后输出的次数：只演示前几次，之后静默以免刷屏。
+const PULSE_ROUNDS: u32 = 3;
 
 /// 启动演示：创建并启动三个 agent，再派发一个内核驱动线程。
 pub fn start() {
@@ -80,14 +82,19 @@ fn worker_program(collector: AgentId) -> Vec<u64> {
     ]
 }
 
-/// `pulse`：每 `PULSE_PERIOD` 个节拍自增并输出一次。
+/// `pulse`：每 `PULSE_PERIOD` 个节拍自增，前 [`PULSE_ROUNDS`] 次输出；
+/// 之后继续定时唤醒但不再打印，避免长期占用控制台。
 fn pulse_program() -> Vec<u64> {
     vec![
         encode(Op::Movi, 1, 0, 1),             // r1 = 1
-        encode(Op::Sleep, 0, 0, PULSE_PERIOD), // 睡一个周期（阻塞点）
+        encode(Op::Movi, 2, 0, PULSE_ROUNDS),  // r2 = 剩余输出次数
+        encode(Op::Sleep, 0, 0, PULSE_PERIOD), // 2: 睡一个周期（阻塞点）
         encode(Op::Add, 0, 1, 0),              // r0 += r1
         encode(Op::Emit, 0, 0, 0),             // 输出计数
-        encode(Op::Jmp, 0, 0, 1),              // 回到睡眠
+        encode(Op::Sub, 2, 1, 0),              // r2 -= 1
+        encode(Op::Jnz, 2, 0, 2),              // 还有次数 -> 回到睡眠
+        encode(Op::Sleep, 0, 0, PULSE_PERIOD), // 7: 静默循环：仍定时唤醒
+        encode(Op::Jmp, 0, 0, 7),
     ]
 }
 

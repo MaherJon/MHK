@@ -5,6 +5,18 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.2.1] - 2026-12-19
+
+**主题：打磨演示噪声，补齐 shell/POSIX 路线图。**
+
+### 变更
+
+- 演示 agent `pulse` 只在前 3 轮输出，之后转为静默的定时循环：仍每 ~3 秒被时钟
+  唤醒（定时睡眠、阻塞态、状态快照继续演示），但不再刷屏；`agents` 里仍能看到它。
+- README（中/英/俄）路线图新增「用户态 shell 与 POSIX 兼容路线」：S1 shell 2.0 →
+  S2 VFS 服务 + fd 表 → S3 POSIX 子集（musl + `ash`/`busybox`）→ S4 真正的 bash，
+  并说明每阶段依赖与「为什么 bash 放最后」的取舍。
+
 ## [0.2.0] - 2026-12-12
 
 **主题：能力下沉——agent 运行时进入内核态，文档与发布流程补齐三语与门禁。**
@@ -69,5 +81,6 @@
   用户态 shell/init（`ps` / `spawn` / `echo` / `clear` / `pid`）、
   无头 QEMU 集成测试。
 
+[0.2.1]: https://github.com/MaherJon/MHK/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/MaherJon/MHK/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/MaherJon/MHK/releases/tag/v0.1.0

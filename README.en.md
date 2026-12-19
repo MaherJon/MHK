@@ -2,7 +2,7 @@
 
 [中文](README.md) | [English](README.en.md) | [Русский](README.ru.md)
 
-> Current version: **0.2.0** · License: GPL-3.0-only · Platform: x86_64 (`no_std`, pure Rust)
+> Current version: **0.2.1** · License: GPL-3.0-only · Platform: x86_64 (`no_std`, pure Rust)
 
 An x86_64 microkernel for the MAHE brand. Design goal: the kernel keeps only the
 three things that cannot be avoided — **address spaces, threads, IPC** — while
@@ -124,8 +124,9 @@ Created --start--> Ready --dispatch--> Running --+-- quantum done --> Ready
 ```
 
 `worker` blocks on its mailbox and forwards doubled values; `collector` sums them and
-exits; `pulse` wakes on a timer and stays alive. After the demo the shell's `agents`
-command keeps showing live kernel agent states.
+exits; `pulse` wakes on a timer, prints three times and then stays silent while still
+being woken in the background (its blocked state remains visible in `agents`).
+After the demo the shell's `agents` command keeps showing live kernel agent states.
 
 ## User space and system calls
 
@@ -309,6 +310,26 @@ x86_64-blog_os.json  Kernel target spec (no_std, soft float, redzone off)
 - [x] **P5 Capability push-down**: in-kernel agent runtime (scheduling/lifecycle/bytecode execution/state
   maintenance), trilingual docs, CI release gates, 0.2.0 release
 - [ ] **P6 Planned**: agent capabilities and quotas, process crash isolation and restart, SMP support
+
+### User-space shell and POSIX compatibility route
+
+Today's shell is a minimal single-process ring3 implementation (builtins plus a key path)
+with no files, file descriptors or process creation. "Run real bash" is not a one-step
+goal: bash needs a file system, an fd table, `fork`/`execve`/`wait4`, signal delivery and
+a tty/termios layer at the same time. The order below keeps every step demonstrable:
+
+| Stage | Content | Depends on |
+|---|---|---|
+| **S1 shell 2.0** | Pipelines, input/output redirection, `;`/`&&` chaining, environment variables, history and line editing, `cd`/`ls`; still ring3 Rust, file operations go to a file service over IPC | Existing IPC + `spawn` |
+| **S2 VFS service + fd table** | File/directory abstraction, `/dev` nodes (tty, null), the kernel keeps only `fd → endpoint` forwarding while file capabilities stay in a user-space service | S1 |
+| **S3 POSIX subset** | musl port (`open`/`stat`/`mmap`/`ioctl`/`fork`/`execve`/`wait4`/`signal`, …), tty/termios, zombie reaping; get `ash`/`busybox` running first | S2 + signal delivery |
+| **S4 real bash** | On top of S3, fill in readline details and job control (process groups, `SIGTSTP`/`SIGCONT`, `tcsetpgrp`) | S3 |
+
+Rationale: S1/S2 make service-based files and the shell experience solid, S3 uses `ash`
+to validate the ABI while keeping the libc surface small, and bash comes last — otherwise
+you would debug a file system, signals and readline three unknowns at once. S1–S4 only
+extend user space and the IPC boundary, so the microkernel boundary (kernel does address
+spaces/threads/IPC/agents only) stays intact.
 
 ## License
 

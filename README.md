@@ -2,7 +2,7 @@
 
 [中文](README.md) | [English](README.en.md) | [Русский](README.ru.md)
 
-> 当前版本：**0.2.0** · 许可证：GPL-3.0-only · 平台：x86_64（`no_std`，纯 Rust）
+> 当前版本：**0.2.1** · 许可证：GPL-3.0-only · 平台：x86_64（`no_std`，纯 Rust）
 
 MAHE 品牌的 x86_64 微内核。设计目标：内核只保留**地址空间、线程、IPC**这三件
 不可回避的事，其余能力（控制台、驱动、文件系统）以服务形式运行在消息循环上。
@@ -110,7 +110,8 @@ Created --start--> Ready --dispatch--> Running --+-- 时间片用完 --> Ready
 [agent] demo done: 6 dispatches, 32 instructions, 5 messages (0 dropped), 2 halts, 0 faults, 1 live
 ```
 
-`worker` 阻塞等消息、翻倍转发；`collector` 求和后结束；`pulse` 定时唤醒长期存活。
+`worker` 阻塞等消息、翻倍转发；`collector` 求和后结束；`pulse` 定时唤醒，前 3 次
+输出后转为静默（仍保持定时唤醒，可在 `agents` 里看到它的阻塞状态）。
 演示之后仍可通过 shell 的 `agents` 命令观察内核 agent 的实时状态。
 
 ## 用户态与系统调用
@@ -281,6 +282,23 @@ x86_64-blog_os.json  内核目标规格（no_std、软浮点、关闭 redzone）
 - [x] **P5 能力下沉**：内核态 agent 运行时（调度/生命周期/字节码执行/状态维护）、
   三语文档、CI 发布门禁、0.2.0 发布
 - [ ] **P6 计划**：agent 能力位与配额、进程崩溃隔离与重启、SMP 支持
+
+### 用户态 shell 与 POSIX 兼容路线
+
+当前 shell 是 ring3 的单进程最小实现（内置命令 + 按键路径），没有文件、fd 与进程创建。
+「跑真正的 bash」不是一步能到的目标：bash 同时依赖文件系统、fd 表、`fork`/`execve`/`wait4`、
+信号投递与 tty/termios。按下面的顺序推进，每一步都能独立演示：
+
+| 阶段 | 内容 | 依赖 |
+|---|---|---|
+| **S1 shell 2.0** | 管道、输入/输出重定向、`;`/`&&` 串联、环境变量、历史与行编辑、`cd`/`ls`；仍是 ring3 Rust，文件操作经 IPC 交给文件服务 | 现有 IPC + `spawn` |
+| **S2 VFS 服务 + fd 表** | 文件/目录抽象、`/dev` 节点（tty、null）、内核只保留 `fd → 端点` 转发，文件能力留在用户态服务 | S1 |
+| **S3 POSIX 子集** | musl 移植（`open`/`stat`/`mmap`/`ioctl`/`fork`/`execve`/`wait4`/`signal` 等）、tty/termios、僵尸进程回收；先跑通 `ash`/`busybox` | S2 + 信号投递 |
+| **S4 真正的 bash** | 在 S3 之上补齐 readline 细节与作业控制（进程组、`SIGTSTP`/`SIGCONT`、`tcsetpgrp`） | S3 |
+
+取舍：S1/S2 把「服务化文件」和「shell 体验」做扎实，S3 用 `ash` 验证 ABI 正确性并控制
+libc 暴露面，最后才引入 bash——否则会在同时调试文件系统、信号和 readline 三个未知量。
+S1–S4 只在用户态与 IPC 边界上扩展，不破坏微内核「内核只做地址空间/线程/IPC/agent」的边界。
 
 ## 许可证
 
