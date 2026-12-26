@@ -2,7 +2,7 @@
 
 [中文](README.md) | [English](README.en.md) | [Русский](README.ru.md)
 
-> 当前版本：**0.3.0** · 许可证：GPL-3.0-only · 平台：x86_64（`no_std`，纯 Rust）
+> 当前版本：**0.4.0** · 许可证：GPL-3.0-only · 平台：x86_64（`no_std`，纯 Rust）
 
 MAHE 品牌的 x86_64 微内核。设计目标：内核只保留**地址空间、线程、IPC**这三件
 不可回避的事，其余能力（控制台、驱动、文件系统）以服务形式运行在消息循环上。
@@ -21,6 +21,10 @@ MAHE 品牌的 x86_64 微内核。设计目标：内核只保留**地址空间�
   独立 L4 页表，调度器切换前改写 CR3。
 - **IPC 与同步**：有界消息通道（阻塞/定时收发）、命名注册表与权限位、
   共享帧零拷贝载荷、睡眠式 Mutex。
+- **只读 VFS 与 fd 表**：编译期 ramfs（`/etc/motd`、`/readme.txt`、`/bin/*`、
+  `/dev/{null,tty,console}`）与每进程 fd 表；Linux ABI 上 `open/read/fstat/
+  getdents64` 直接可用，glibc 的 `opendir/readdir` 与 shell 的 `ls`/`cat`
+  走同一条路径。
 - **内核态 agent 运行时**：定长字节码 VM、agent 状态机、有界邮箱、时间片调度、
   生命周期 API（启动/挂起/恢复/终止/回收）、累计统计。
 - **可观测性**：线性帧缓冲终端（VBE + 8x8 字体，VGA 文本回退）、串口全量日志、
@@ -37,17 +41,18 @@ MAHE 品牌的 x86_64 微内核。设计目标：内核只保留**地址空间�
 | `src/sync` | ticket 自旋锁（含 `lock_irqsave`）、通用等待队列、睡眠式 Mutex |
 | `src/task` | 线程对象（内核/用户两种入口）、轮转调度器、阻塞/唤醒、定时等待（睡眠队列）、微基准 |
 | `src/process` | 进程对象与注册表、ELF64 加载器、ramdisk（内嵌用户程序，按名字查找） |
+| `src/vfs` | 只读 ramfs（编译期节点表、目录推导、路径规范化）与每进程 fd 表 |
 | `src/ipc` | 有界消息通道（阻塞/定时收发）、命名注册表与权限位、共享帧零拷贝载荷 |
 | `src/syscall` | `int 0x80` 汇编桩、寄存器帧、系统调用分发 |
 | `src/agent` | **内核态 agent 运行时**：agent 对象/状态机、字节码 VM、agent 调度器、纯内核演示与基准 |
 | `src/server` | 服务的内核侧登记（示例：console 的通道注册） |
 | `src/utils` | 控制台设备层（串口 + 帧缓冲终端/VGA 回退）、VBE 模式设置、日志、panic 输出 |
-| `user/` | 独立的用户态程序包（console 服务、shell/init、hello 示例），自成 workspace |
+| `user/` | 独立的用户态程序包（console 服务、shell/init、hello 示例）与 `fs/` 里的 ramfs 文本 |
 
 启动顺序：日志 → GDT/IDT/PIC → 帧分配/页表/堆 → 帧缓冲终端 → 任务/进程子系统
-→ **agent 运行时（自检 + 运行器线程）** → 服务注册 → 装载 ramdisk 里的 console
-与 shell（用户态 init）→ IPC 演示 → **内核态 agent 演示** → idle 主循环
-（`check_resched` + `hlt`）。
+→ **只读 VFS 与 fd 表** → **agent 运行时（自检 + 运行器线程）** → 服务注册
+→ 装载 ramdisk 里的 console 与 shell（用户态 init）→ IPC 演示
+→ **内核态 agent 演示** → idle 主循环（`check_resched` + `hlt`）。
 
 ## 内核态 agent 运行时
 
@@ -174,7 +179,9 @@ Created --start--> Ready --dispatch--> Running --+-- 时间片用完 --> Ready
   已实现 `read`/`write`/`writev`、`mmap`/`munmap`/`mprotect`、`brk`、
   `arch_prctl`（`FS` 基址 = 线程 TLS）、`clock_gettime`/`nanosleep`、
   `uname`/`getpid`/`gettid`、`rt_sig*`（记录但不投递）、`futex`（单线程直接放行）、
-  `exit_group` 等。
+  `exit_group`，以及文件相关的 `openat`/`open`/`close`/`pread64`/`lseek`/
+  `fstat`/`newfstatat`/`getdents64`/`dup*`/`fcntl`/`access`/`ioctl`/`getcwd`
+  （落到内核 VFS 与进程 fd 表，见下一节）。
 - **进程初始状态**：ELF 装载后按 Linux 约定铺栈——`argc/argv/envp` 与 `auxv`
   （`AT_PAGESZ`/`AT_PHDR`/`AT_PHENT`/`AT_PHNUM`/`AT_ENTRY`/`AT_RANDOM`/
   `AT_EXECFN`/`AT_PLATFORM`/`AT_CLKTCK` 等），进入 ring3 前清零通用寄存器
@@ -188,16 +195,52 @@ Created --start--> Ready --dispatch--> Running --+-- 时间片用完 --> Ready
 验收（`make linux-compat`，无头 QEMU）：
 
 ```text
-[INFO ] linux ABI ready (syscall entry 0x309680, low user base 0x10000000, SFMASK 0x47700)
+[INFO ] vfs ready: read-only ramfs, 12 nodes, 32 fds per process
+[INFO ] linux process 3: brk starts at 0x200ab000
 [INFO ] glibc hello running via linux ABI (pid 3, image 672192 bytes)
-[INFO ] [linux] first syscall: nr=12 rip=0x200214db, rsp=0x1fffffffee20
+[INFO ] glibc filetest running via linux ABI (pid 4, image 676288 bytes)
 hello from glibc (pid=3)
+filetest: /etc/motd regular=1 size=233
+filetest: first line: Welcome to MHK (MAHE Kernel).
+filetest: closed fd rejected with EBADF
+filetest: stdout isatty=1
+filetest: readdir /etc -> motd
+filetest: readdir entries=1
+filetest: missing path fd=-1 errno=2
 [INFO ] [linux] thread 4 exited from ring3 with code 0
+[INFO ] [linux] thread 5 exited from ring3 with code 0
 ```
 
 脚本还断言串口里**不出现** `[linux] unknown syscall`、`EXCEPTION:` 与 `PANIC`
 ——兼容层不允许靠「吞掉错误」蒙混过关。尚未实现的部分（真正的信号投递、
-`fork`/`execve`、文件系统）一律显式返回 `-ENOSYS`/`-ENOENT` 并在串口告警。
+`fork`/`execve`、可写文件系统）一律显式返回 `-ENOSYS`/`-EROFS`/`-ENOENT`。
+
+## 文件系统与 fd 表（VFS）
+
+0.4.0 的内核 VFS 是**只读 ramfs**，但它是真的文件系统而不是演示桩：
+
+| 关注点 | 实现 |
+|---|---|
+| 节点表 | `src/vfs/mod.rs`：编译期常量表，内容是 `user/fs/*.txt`（`include_bytes!`）与 ramdisk 里的程序镜像 |
+| 目录 | 不单独维护：父目录 = 路径去掉最后一段，因此 `/`、`/etc`、`/bin`、`/dev` 与文件表不可能不一致 |
+| 路径 | 规范化 `.`、`..`、重复斜杠；没有 cwd，相对路径按根目录解释 |
+| 设备 | `/dev/null`（读 EOF、写丢弃）、`/dev/tty` 与 `/dev/console`（读键盘、写控制台） |
+| fd 表 | 每进程 `FdTable`（32 项），进程创建即安装 0/1/2；`dup`/`dup2`/`dup3`/`fcntl` 都会改变它 |
+| 错误面 | 写普通文件 `EROFS`、打开目录写 `EISDIR`、`read` 目录 `EISDIR`、关闭的 fd `EBADF`、缺失路径 `ENOENT` |
+
+两条 ABI 共用同一张表：glibc 程序的 `open("/etc/motd")` 与 shell 的
+`cat /etc/motd` 都落到 `vfs::lookup` + 该进程的 fd 表。`struct stat` 与
+`linux_dirent64` 由内核按 x86_64 布局填写，stdout 因 `fstat` 看到字符设备、
+`ioctl(TCGETS)` 成功而自动切到**行缓冲**——`printf` 的输出因此逐行出现。
+
+边界（写进代码而不是文档里糊过去）：
+
+- 只读：`O_CREAT` 返回 `-EROFS`，没有块设备与写回路径；
+- tty 是原始模式：`read` 逐字节返回、没有行规程与回显，`TCGETS` 如实报
+  0 标志位，`TCSETS*` 接受但不改变行为；
+- `S2b`（文件能力留在用户态服务里）需要先补**双向 IPC**：当前用户态只有
+  `ipc_recv`/`wait`，没有发送方向的系统调用，所以这一版把 VFS 放在内核里，
+  并在路线图里保留 S2b。
 
 ## 快速开始
 
@@ -226,8 +269,8 @@ make run                                                    # 构建并在 QEMU 
 | `make selftest` | 启动两个忙循环线程，验证中断内抢占 |
 | `make ipc-selftest` | 验证注册表/阻塞通道/超时/睡眠式 Mutex |
 | `make test` | 无头 QEMU 集成测试（注入按键、断言串口标记） |
-| `make glibc-hello` | 用主机 gcc 静态链接 glibc 验收程序（`target/linux/glibc-hello`） |
-| `make linux-compat` | Linux ABI 验收：glibc 程序在 ring3 跑通并正常退出 |
+| `make glibc-hello` | 用主机 gcc 静态链接两个 glibc 验收程序（`target/linux/glibc-{hello,filetest}`） |
+| `make linux-compat` | Linux ABI + VFS 验收：glibc 程序在 ring3 跑通、读写文件并正常退出 |
 | `make bench` | 微基准（release 镜像）：syscall 往返、上下文切换、agent 指令吞吐 |
 | `make version-check` | 校验 Cargo/README/CHANGELOG 的版本号一致 |
 | `make fmt` / `make lint` | 格式检查 / Clippy（内核 + 用户程序） |
@@ -243,17 +286,23 @@ VBE（例如真实硬件）时自动回退到 VGA 文本模式；**串口始终�
 
 - `console`：IPC 消息循环示例，打印内核发来的消息（含 4 KiB 共享帧载荷）；
 - `shell`（用户态 init）：交互式终端，`help` / `ps` / `agents` /
-  `spawn <name>` / `echo` / `clear` / `pid`。`spawn hello` 会启动 hello 示例，
-  它的打印与退出码都会出现在串口日志里。
+  `spawn <name>` / `ls [dir]` / `cat <file>` / `echo` / `clear` / `pid`。
+  `spawn hello` 会启动 hello 示例；`ls`/`cat` 走 Linux ABI 与内核 fd 表。
 
 ```text
 MHK> ps
 pid name
 1 console
 2 shell
+MHK> ls /etc
+ls /etc:
+  motd
+MHK> cat /etc/motd
+Welcome to MHK (MAHE Kernel).
+...
 MHK> agents
 id name state pc insns mbox
-5 pulse blocked pc=2 insns=11 mbox=0
+5 pulse blocked pc=3 insns=8 mbox=0
 MHK> spawn hello
 spawned `hello` as pid 3
 [hello] started in ring3, pid 3
@@ -266,12 +315,14 @@ shell 线程（`pending_wakes` 保证「唤醒早于挂起」不丢事件）。
 
 无头 QEMU 集成测试（`make test`）通过 monitor 注入按键驱动 shell，再断言串口
 输出：帧缓冲就绪、`int 0x80` 来自 ring3、IPC 与零拷贝载荷、agent 自检 14/14、
-agent 演示与定时唤醒、`ps`/`agents` 输出、`spawn hello` 的退出码；同时断言
-日志里不出现 `FAILED` / `[agent] fault` / `PANIC`。
+agent 演示与定时唤醒、`ps`/`agents` 输出、`spawn hello` 的退出码，以及
+`ls /etc`/`cat /etc/motd` 经内核 VFS 读出的目录项与文件内容；同时断言日志里
+不出现 `FAILED` / `[agent] fault` / `PANIC`。
 
 Linux 兼容性验收（`make linux-compat`）单独跑一份带 `linux-compat` 特性的镜像：
-断言 glibc 的输出、`brk` 起点登记、正常退出码，并**拒绝**任何未知系统调用与
-CPU 异常（见上一节）。
+第一个程序验证启动面（`brk` 起点、printf、退出码），第二个 `filetest` 验证
+VFS 与 fd 表（`fstat` 大小、`read` 内容、关闭后 `EBADF`、`isatty`、
+`readdir`、缺失路径 `ENOENT`），并**拒绝**任何未知系统调用与 CPU 异常。
 
 微基准（`make bench`，release 镜像，单位 TSC 周期，仅比较数量级；数值随机器浮动）：
 
@@ -290,6 +341,7 @@ src/
   memory/        frame_allocator.rs paging.rs heap.rs
   task/          thread.rs scheduler.rs selftest.rs bench.rs
   process/       mod.rs elf.rs ramdisk.rs
+  vfs/           mod.rs（只读 ramfs 节点表、路径规范化、每进程 fd 表）
   ipc/           channel.rs registry.rs shared.rs selftest.rs
   agent/         agent.rs vm.rs sched.rs demo.rs bench.rs
   sync/          spinlock.rs waitqueue.rs mutex.rs
@@ -302,9 +354,11 @@ user/                        用户态程序包（no_std，自成 workspace）
   src/main.rs                控制台服务（IPC 消息循环）
   src/bin/shell.rs           shell / 用户态 init
   src/bin/hello.rs           最小示例程序
+  fs/                        ramfs 文本（motd.txt / readme.txt，构建期内嵌）
   user.ld                    链接脚本（基址 = USER_PROGRAM_BASE）
   x86_64-user.json           用户态目标规格
   glibc/hello.c              Linux ABI 验收程序（主机 gcc 静态链接 glibc）
+  glibc/filetest.c           VFS + fd 表验收程序（open/read/fstat/readdir）
 tests/               无头 QEMU 集成测试（integration.sh）与 Linux 兼容验收（linux-compat.sh）
 .github/workflows/   CI（构建/格式/Clippy/集成测试/基准/版本校验/发布）
 x86_64-blog_os.json  内核目标规格（no_std、软浮点、关闭 redzone）
@@ -332,7 +386,11 @@ x86_64-blog_os.json  内核目标规格（no_std、软浮点、关闭 redzone）
 - [x] **P6 GNU 兼容**：Linux ABI 兼容层——`syscall` 入口、Linux 编号与 errno、
   `auxv`/TLS/`brk`/匿名 `mmap`、低地址用户映射写时克隆、SSE 使能；
   主机 gcc 静态链接的**真实 glibc 程序**在 ring3 跑通并正常退出（0.3.0）
-- [ ] **P7 计划**：agent 能力位与配额、进程崩溃隔离与重启、SMP 支持
+- [x] **P7 VFS 与 fd 表**：只读 ramfs（编译期节点表、目录推导、路径规范化）、
+  每进程 fd 表、Linux 文件系统调用面；glibc 的 `opendir/readdir` 与 shell 的
+  `ls`/`cat` 走同一条路径（0.4.0）
+- [ ] **P8 计划**：双向 IPC 与用户态文件服务（S2b）、可写文件系统、
+  agent 能力位与配额、进程崩溃隔离与重启、SMP 支持
 
 ### 用户态 shell 与 POSIX 兼容路线
 
@@ -343,14 +401,16 @@ x86_64-blog_os.json  内核目标规格（no_std、软浮点、关闭 redzone）
 | 阶段 | 内容 | 依赖 |
 |---|---|---|
 | **S1 shell 2.0** | 管道、输入/输出重定向、`;`/`&&` 串联、环境变量、历史与行编辑、`cd`/`ls`；仍是 ring3 Rust，文件操作经 IPC 交给文件服务 | 现有 IPC + `spawn` |
-| **S2 VFS 服务 + fd 表** | 文件/目录抽象、`/dev` 节点（tty、null）、内核只保留 `fd → 端点` 转发，文件能力留在用户态服务 | S1 |
+| **S2 VFS 服务 + fd 表** | S2a（0.4.0 已完成）：内核只读 ramfs + 每进程 fd 表 + Linux 文件系统调用；S2b：把文件能力留在用户态服务，内核只保留 `fd → 端点` 转发 | S1；S2b 还需双向 IPC |
 | **S3 POSIX 子集** | 在已跑通的 Linux ABI 之上补 `open`/`stat`/`ioctl`/`fork`/`execve`/`wait4`/`signal` 与 tty/termios、僵尸回收；先跑通 `ash`/`busybox` | S2 + 信号投递 |
 | **S4 真正的 bash** | 在 S3 之上补齐 readline 细节与作业控制（进程组、`SIGTSTP`/`SIGCONT`、`tcsetpgrp`） | S3 |
 
 取舍：S1/S2 把「服务化文件」和「shell 体验」做扎实，S3 先让静态 libc 程序在
-现有 ABI 上跑起来（0.3.0 已完成 `syscall`/`auxv`/TLS/`brk`/`mmap` 这一层），
-再用 `ash` 验证 ABI 正确性并控制 libc 暴露面，最后才引入 bash——否则会在同时调试
-文件系统、信号和 readline 三个未知量。
+现有 ABI 上跑起来（0.3.0 完成 `syscall`/`auxv`/TLS/`brk`/`mmap`，0.4.0 完成
+只读 VFS 与 fd 表，即 S2a），再用 `ash` 验证 ABI 正确性并控制 libc 暴露面，
+最后才引入 bash——否则会在同时调试文件系统、信号和 readline 三个未知量。
+S2b 要求先把 IPC 补成双向（用户态目前只有 `ipc_recv`/`wait`），再谈「文件能力
+留在用户态服务」。
 S1–S4 只在用户态与 IPC 边界上扩展，不破坏微内核「内核只做地址空间/线程/IPC/agent」的边界。
 
 ## 许可证

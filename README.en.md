@@ -2,7 +2,7 @@
 
 [中文](README.md) | [English](README.en.md) | [Русский](README.ru.md)
 
-> Current version: **0.3.0** · License: GPL-3.0-only · Platform: x86_64 (`no_std`, pure Rust)
+> Current version: **0.4.0** · License: GPL-3.0-only · Platform: x86_64 (`no_std`, pure Rust)
 
 An x86_64 microkernel for the MAHE brand. Design goal: the kernel keeps only the
 three things that cannot be avoided — **address spaces, threads, IPC** — while
@@ -25,6 +25,10 @@ user-space component.
   each process owns an L4 page table and the scheduler switches CR3 before running it.
 - **IPC and synchronization**: bounded message channels (blocking/timed),
   a naming registry with rights bits, zero-copy shared-frame payloads, sleeping Mutex.
+- **Read-only VFS and fd table**: compile-time ramfs (`/etc/motd`, `/readme.txt`,
+  `/bin/*`, `/dev/{null,tty,console}`) plus a per-process fd table; on the Linux ABI
+  `open/read/fstat/getdents64` work directly, and glibc's `opendir/readdir` and the
+  shell's `ls`/`cat` take the same path.
 - **In-kernel agent runtime**: fixed-size bytecode VM, agent state machine, bounded
   mailboxes, time-sliced scheduling, lifecycle API (start/suspend/resume/kill/reap),
   cumulative statistics.
@@ -44,17 +48,19 @@ user-space component.
 | `src/sync` | Ticket spinlock (with `lock_irqsave`), generic wait queue, sleeping Mutex |
 | `src/task` | Thread objects (kernel/user entries), round-robin scheduler, block/wake, timed waits (sleep queue), micro benchmarks |
 | `src/process` | Process objects and registry, ELF64 loader, ramdisk (embedded user programs looked up by name) |
+| `src/vfs` | Read-only ramfs (compile-time node table, derived directories, path normalization) and the per-process fd table |
 | `src/ipc` | Bounded message channels (blocking/timed), naming registry with rights, zero-copy shared frames |
 | `src/syscall` | `int 0x80` assembly stub, register frame, syscall dispatch |
 | `src/agent` | **In-kernel agent runtime**: agent objects/state machine, bytecode VM, agent scheduler, kernel-only demo and benchmark |
 | `src/server` | Kernel-side service registration (example: console channel) |
 | `src/utils` | Console device layer (serial + framebuffer terminal/VGA fallback), VBE mode setup, logging, panic output |
-| `user/` | Standalone user-space package (console service, shell/init, hello example), its own workspace |
+| `user/` | Standalone user-space package (console service, shell/init, hello example) plus `fs/` with the ramfs texts |
 
 Boot order: logging → GDT/IDT/PIC → frames/page tables/heap → framebuffer terminal →
-task/process subsystems → **agent runtime (self-test + runner thread)** → service
-registration → load console and shell from ramdisk (user-space init) → IPC demo →
-**in-kernel agent demo** → idle loop (`check_resched` + `hlt`).
+task/process subsystems → **read-only VFS and fd table** → **agent runtime
+(self-test + runner thread)** → service registration → load console and shell from
+ramdisk (user-space init) → IPC demo → **in-kernel agent demo** → idle loop
+(`check_resched` + `hlt`).
 
 ## In-kernel agent runtime
 
@@ -199,7 +205,10 @@ path lives next to `int 0x80`:
   `mmap`/`munmap`/`mprotect`, `brk`, `arch_prctl` (`FS` base = thread TLS),
   `clock_gettime`/`gettimeofday`/`nanosleep`, `uname`, `getpid`/`gettid`/
   `getppid`, `rt_sig*` (recorded, not delivered), `futex` (single-threaded
-  pass-through), `getrandom`, `getrlimit`/`prlimit64`, `exit_group`.
+  pass-through), `getrandom`, `getrlimit`/`prlimit64`, `exit_group`, and the
+  file calls `openat`/`open`/`close`/`pread64`/`lseek`/`fstat`/`newfstatat`/
+  `getdents64`/`dup*`/`fcntl`/`access`/`ioctl`/`getcwd`, which land on the
+  kernel VFS and the process fd table (next section).
 - **Initial process state**: after ELF loading the stack follows the Linux
   layout (`argc`/`argv`/`envp` plus `auxv` with `AT_PAGESZ`, `AT_PHDR`,
   `AT_PHENT`, `AT_PHNUM`, `AT_ENTRY`, `AT_RANDOM`, `AT_EXECFN`,
@@ -215,17 +224,54 @@ path lives next to `int 0x80`:
 Acceptance (`make linux-compat`, headless QEMU):
 
 ```text
-[INFO ] linux ABI ready (syscall entry 0x309680, low user base 0x10000000, SFMASK 0x47700)
+[INFO ] vfs ready: read-only ramfs, 12 nodes, 32 fds per process
+[INFO ] linux process 3: brk starts at 0x200ab000
 [INFO ] glibc hello running via linux ABI (pid 3, image 672192 bytes)
-[INFO ] [linux] first syscall: nr=12 rip=0x200214db, rsp=0x1fffffffee20
+[INFO ] glibc filetest running via linux ABI (pid 4, image 676288 bytes)
 hello from glibc (pid=3)
+filetest: /etc/motd regular=1 size=233
+filetest: first line: Welcome to MHK (MAHE Kernel).
+filetest: closed fd rejected with EBADF
+filetest: stdout isatty=1
+filetest: readdir /etc -> motd
+filetest: readdir entries=1
+filetest: missing path fd=-1 errno=2
 [INFO ] [linux] thread 4 exited from ring3 with code 0
+[INFO ] [linux] thread 5 exited from ring3 with code 0
 ```
 
 The script also asserts that the serial log contains no
 `[linux] unknown syscall`, `EXCEPTION:` or `PANIC` — the layer is not allowed
 to hide errors. Unimplemented parts (real signal delivery, `fork`/`execve`,
-a file system) return `-ENOSYS`/`-ENOENT` explicitly and log a warning.
+writable file systems) return `-ENOSYS`/`-EROFS`/`-ENOENT` explicitly.
+
+## File system and fd table (VFS)
+
+The 0.4.0 kernel VFS is a **read-only ramfs**, but a real one rather than a demo stub:
+
+| Concern | Implementation |
+|---|---|
+| Node table | `src/vfs/mod.rs`: compile-time table whose contents come from `user/fs/*.txt` (`include_bytes!`) and the ramdisk program images |
+| Directories | Not maintained separately: the parent of a path is the path minus its last component, so `/`, `/etc`, `/bin`, `/dev` can never disagree with the file table |
+| Paths | Normalized (`.`, `..`, repeated slashes); there is no cwd, relative paths resolve against the root |
+| Devices | `/dev/null` (reads EOF, discards writes), `/dev/tty` and `/dev/console` (read keyboard, write console) |
+| fd table | One `FdTable` per process (32 slots), with 0/1/2 installed at process creation; `dup`/`dup2`/`dup3`/`fcntl` all operate on it |
+| Errors | Writing a regular file `EROFS`, opening a directory for write `EISDIR`, `read` on a directory `EISDIR`, closed fd `EBADF`, missing path `ENOENT` |
+
+Both ABIs share the same table: glibc's `open("/etc/motd")` and the shell's
+`cat /etc/motd` both go through `vfs::lookup` and that process's fd table.
+`struct stat` and `linux_dirent64` are filled in the x86_64 layout; because
+`fstat` reports a character device and `ioctl(TCGETS)` succeeds, stdout is
+automatically **line buffered**, so `printf` output appears line by line.
+
+Boundaries (kept in code, not papered over in prose):
+
+- read-only: `O_CREAT` returns `-EROFS`, there is no block device and no write-back;
+- the tty is raw: `read` returns one byte at a time with no line discipline or echo,
+  `TCGETS` honestly reports zero flags, and `TCSETS*` succeeds without changing anything;
+- `S2b` (file capabilities in a user-space service) needs **bidirectional IPC** first:
+  user space currently only has `ipc_recv`/`wait`, so this release keeps the VFS in
+  the kernel and leaves S2b on the roadmap.
 
 ## Quick start
 
@@ -254,8 +300,8 @@ Common commands (see [Makefile](Makefile)):
 | `make selftest` | Two busy-loop threads to verify in-interrupt preemption |
 | `make ipc-selftest` | Verify registry/blocking channels/timeouts/sleeping Mutex |
 | `make test` | Headless QEMU integration test (injects keys, asserts serial markers) |
-| `make glibc-hello` | Build the glibc acceptance program with the host gcc (`target/linux/glibc-hello`) |
-| `make linux-compat` | Linux ABI acceptance: the glibc program runs in ring3 and exits cleanly |
+| `make glibc-hello` | Build the two glibc acceptance programs with the host gcc (`target/linux/glibc-{hello,filetest}`) |
+| `make linux-compat` | Linux ABI + VFS acceptance: glibc programs run in ring3, read files and exit cleanly |
 | `make bench` | Micro benchmarks on a release image: syscall round trip, context switch, agent throughput |
 | `make version-check` | Verify version consistency across Cargo/README/CHANGELOG |
 | `make fmt` / `make lint` | Format check / Clippy (kernel + user programs) |
@@ -273,17 +319,24 @@ Two ramdisk programs start in order:
 - `console`: IPC message-loop example that prints messages from the kernel
   (including a 4 KiB shared-frame payload);
 - `shell` (user-space init): interactive terminal with `help` / `ps` / `agents` /
-  `spawn <name>` / `echo` / `clear` / `pid`. `spawn hello` starts the hello example;
-  its output and exit code appear on the serial log.
+  `spawn <name>` / `ls [dir]` / `cat <file>` / `echo` / `clear` / `pid`.
+  `spawn hello` starts the hello example; `ls`/`cat` use the Linux ABI and the
+  kernel fd table.
 
 ```text
 MHK> ps
 pid name
 1 console
 2 shell
+MHK> ls /etc
+ls /etc:
+  motd
+MHK> cat /etc/motd
+Welcome to MHK (MAHE Kernel).
+...
 MHK> agents
 id name state pc insns mbox
-5 pulse blocked pc=2 insns=11 mbox=0
+5 pulse blocked pc=3 insns=8 mbox=0
 MHK> spawn hello
 spawned `hello` as pid 3
 [hello] started in ring3, pid 3
@@ -297,13 +350,15 @@ blocked in `SYS_WAIT_KEY` (`pending_wakes` guarantees no lost "wake before block
 The headless QEMU integration test (`make test`) drives the shell through QEMU monitor
 `sendkey` injection and asserts serial output: framebuffer ready, `int 0x80` from
 ring3, IPC and zero-copy payloads, agent self-test 14/14, agent demo and timer wakeup,
-`ps`/`agents` output, and the exit code of `spawn hello`; it also asserts that no
-`FAILED` / `[agent] fault` / `PANIC` marker appears.
+`ps`/`agents` output, the exit code of `spawn hello`, and the directory entries and
+file contents that `ls /etc` / `cat /etc/motd` read through the kernel VFS; it also
+asserts that no `FAILED` / `[agent] fault` / `PANIC` marker appears.
 
 The Linux ABI acceptance (`make linux-compat`) boots a separate image built with
-the `linux-compat` feature: it asserts the glibc output, the `brk` registration and
-the clean exit code, and rejects any unknown syscall or CPU exception (see the
-section above).
+the `linux-compat` feature: the first program checks the startup surface (`brk`
+registration, printf, exit code), the second (`filetest`) checks the VFS and fd
+table (`fstat` size, `read` contents, `EBADF` after close, `isatty`, `readdir`,
+`ENOENT` for a missing path), and any unknown syscall or CPU exception is rejected.
 
 Micro benchmarks (`make bench`, release image, TSC cycles, order of magnitude only;
 values vary per machine):
@@ -323,6 +378,7 @@ src/
   memory/        frame_allocator.rs paging.rs heap.rs
   task/          thread.rs scheduler.rs selftest.rs bench.rs
   process/       mod.rs elf.rs ramdisk.rs
+  vfs/           mod.rs (read-only ramfs node table, path normalization, per-process fd table)
   ipc/           channel.rs registry.rs shared.rs selftest.rs
   agent/         agent.rs vm.rs sched.rs demo.rs bench.rs
   sync/          spinlock.rs waitqueue.rs mutex.rs
@@ -335,9 +391,11 @@ user/                        User-space package (no_std, own workspace)
   src/main.rs                Console service (IPC message loop)
   src/bin/shell.rs           Shell / user-space init
   src/bin/hello.rs           Minimal example program
+  fs/                        ramfs texts (motd.txt / readme.txt, embedded at build time)
   user.ld                    Linker script (base = USER_PROGRAM_BASE)
   x86_64-user.json           User-space target spec
   glibc/hello.c              Linux ABI acceptance program (host gcc, static glibc)
+  glibc/filetest.c           VFS + fd table acceptance program (open/read/fstat/readdir)
 tests/               Headless QEMU integration test (integration.sh) and Linux ABI check (linux-compat.sh)
 .github/workflows/   CI (build/format/Clippy/integration/bench/version/release)
 x86_64-blog_os.json  Kernel target spec (no_std, soft float, redzone off)
@@ -362,7 +420,8 @@ x86_64-blog_os.json  Kernel target spec (no_std, soft float, redzone off)
 - [x] **P4 Observability/ecosystem**: framebuffer terminal, user-space shell/init, headless tests and benchmarks
 - [x] **P5 Capability push-down**: in-kernel agent runtime (scheduling/lifecycle/bytecode execution/state maintenance), trilingual docs, CI release gates, 0.2.0 release
 - [x] **P6 GNU compatibility**: Linux ABI layer — `syscall` entry, Linux numbers and errno, `auxv`/TLS/`brk`/anonymous `mmap`, copy-on-write low-address user mappings, SSE enablement; a **real glibc** program statically linked by the host gcc runs in ring3 and exits cleanly (0.3.0)
-- [ ] **P7 Planned**: agent capabilities and quotas, process crash isolation and restart, SMP support
+- [x] **P7 VFS and fd table**: read-only ramfs (compile-time node table, derived directories, path normalization), per-process fd table, Linux file syscalls; glibc's `opendir/readdir` and the shell's `ls`/`cat` share one path (0.4.0)
+- [ ] **P8 Planned**: bidirectional IPC and a user-space file service (S2b), writable file systems, agent capabilities and quotas, process crash isolation and restart, SMP support
 
 ### User-space shell and POSIX compatibility route
 
@@ -374,16 +433,19 @@ a tty/termios layer at the same time. The order below keeps every step demonstra
 | Stage | Content | Depends on |
 |---|---|---|
 | **S1 shell 2.0** | Pipelines, input/output redirection, `;`/`&&` chaining, environment variables, history and line editing, `cd`/`ls`; still ring3 Rust, file operations go to a file service over IPC | Existing IPC + `spawn` |
-| **S2 VFS service + fd table** | File/directory abstraction, `/dev` nodes (tty, null), the kernel keeps only `fd → endpoint` forwarding while file capabilities stay in a user-space service | S1 |
+| **S2 VFS service + fd table** | S2a (done in 0.4.0): in-kernel read-only ramfs + per-process fd table + Linux file syscalls; S2b: move file capabilities into a user-space service, leaving only `fd → endpoint` forwarding in the kernel | S1; S2b also needs bidirectional IPC |
 | **S3 POSIX subset** | On top of the already working Linux ABI, add `open`/`stat`/`ioctl`/`fork`/`execve`/`wait4`/`signal`, tty/termios and zombie reaping; get `ash`/`busybox` running first | S2 + signal delivery |
 | **S4 real bash** | On top of S3, fill in readline details and job control (process groups, `SIGTSTP`/`SIGCONT`, `tcsetpgrp`) | S3 |
 
 Rationale: S1/S2 make service-based files and the shell experience solid, S3 first gets
-statically linked libc programs running on the existing ABI (0.3.0 already covers
-`syscall`/`auxv`/TLS/`brk`/`mmap`), then uses `ash` to validate the ABI while keeping the
-libc surface small, and bash comes last — otherwise you would debug a file system, signals
-and readline three unknowns at once. S1–S4 only extend user space and the IPC boundary, so
-the microkernel boundary (kernel does address spaces/threads/IPC/agents only) stays intact.
+statically linked libc programs running on the existing ABI (0.3.0 covered
+`syscall`/`auxv`/TLS/`brk`/`mmap`, 0.4.0 adds the read-only VFS and fd table, i.e. S2a),
+then uses `ash` to validate the ABI while keeping the libc surface small, and bash comes
+last — otherwise you would debug a file system, signals and readline three unknowns at
+once. S2b needs the IPC to become bidirectional first (user space currently only has
+`ipc_recv`/`wait`) before file capabilities can move out of the kernel.
+S1–S4 only extend user space and the IPC boundary, so the microkernel boundary
+(kernel does address spaces/threads/IPC/agents only) stays intact.
 
 ## License
 

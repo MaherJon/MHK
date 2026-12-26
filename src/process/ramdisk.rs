@@ -39,6 +39,16 @@ pub static GLIBC_HELLO_IMAGE: &[u8] = include_bytes!(concat!(
     "/target/linux/glibc-hello"
 ));
 
+/// Linux ABI 验收镜像（VFS）：同一条 gcc 静态链接命令产出的 filetest。
+///
+/// 它通过 glibc 的 `open`/`read`/`fstat`/`isatty`/`opendir` 访问内核只读
+/// ramfs，验收 fd 表与目录项是否真的按 Linux 语义工作。
+#[cfg(feature = "linux-compat")]
+pub static GLIBC_FILETEST_IMAGE: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/target/linux/glibc-filetest"
+));
+
 /// ramdisk 清单：(名字, 镜像)。
 pub static IMAGES: &[(&str, &[u8])] = &[
     ("console", CONSOLE_IMAGE),
@@ -46,6 +56,8 @@ pub static IMAGES: &[(&str, &[u8])] = &[
     ("hello", HELLO_IMAGE),
     #[cfg(feature = "linux-compat")]
     ("glibc-hello", GLIBC_HELLO_IMAGE),
+    #[cfg(feature = "linux-compat")]
+    ("glibc-filetest", GLIBC_FILETEST_IMAGE),
 ];
 
 /// 按名字查找镜像；返回 ramdisk 里的名字（`'static`，可作进程名）与字节。

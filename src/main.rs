@@ -8,7 +8,7 @@
 #![no_main]
 #![allow(non_snake_case)] // crate 名 MHK_kernel 由项目固定
 
-use MHK_kernel::{agent, arch, ipc, linux, memory, process, server, task, utils};
+use MHK_kernel::{agent, arch, ipc, linux, memory, process, server, task, utils, vfs};
 use bootloader::bootinfo::BootInfo;
 
 /// 内核入口。bootloader 0.9 以 `&'static BootInfo` 为参数跳转到该符号，
@@ -45,6 +45,9 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
 
     // 4.1 进程子系统（独立地址空间，为 ring3 用户进程提供隔离）
     process::init();
+
+    // 4.1.1 只读 VFS：ramfs 节点表 + 每进程 fd 表（0/1/2 已由进程创建时安装）
+    vfs::init();
 
     // 4.2 内核态 agent 运行时：agent 的调度、生命周期、指令执行与状态
     //     维护全部在内核里完成，启动自检不依赖任何用户态组件
@@ -86,6 +89,16 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
             "glibc hello running via linux ABI (pid {}, image {} bytes)",
             glibc_process.id.0,
             process::ramdisk::GLIBC_HELLO_IMAGE.len()
+        );
+
+        // 6.2.2 第二个验收程序：glibc 的 open/read/fstat/isatty/readdir 走内核
+        //       VFS + fd 表（/etc/motd、/etc 目录项、缺失路径的 ENOENT）
+        let (filetest_process, _) = process::spawn_linux_by_name("glibc-filetest")
+            .expect("ramdisk: missing `glibc-filetest` (did `make glibc-hello` succeed?)");
+        log::info!(
+            "glibc filetest running via linux ABI (pid {}, image {} bytes)",
+            filetest_process.id.0,
+            process::ramdisk::GLIBC_FILETEST_IMAGE.len()
         );
     }
 

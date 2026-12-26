@@ -116,7 +116,6 @@ pub struct Line {
     buf: [u8; 192],
     len: usize,
 }
-
 impl Default for Line {
     fn default() -> Self {
         Self::new()
@@ -184,4 +183,78 @@ impl Line {
     pub fn flush(&self) {
         write(self.as_bytes());
     }
+}
+
+// ---------------------------------------------------------------------------
+// Linux ABI（`syscall` 指令）
+//
+// shell 的 `ls`/`cat` 直接走 Linux 编号与内核 fd 表：与主机 gcc 编译的
+// glibc 程序访问的是同一套 VFS，不会出现「用户态一套、兼容层一套」的
+// 两份实现。
+// ---------------------------------------------------------------------------
+
+/// 相对当前工作目录（内核没有 cwd，按根目录解释）。
+pub const AT_FDCWD: u64 = -100i64 as u64;
+/// `open` 标志：只读。
+pub const O_RDONLY: u64 = 0;
+/// `open` 标志：必须是目录。
+pub const O_DIRECTORY: u64 = 0o200000;
+
+/// 返回值是否为负 errno（Linux ABI 的失败形式）。
+pub fn failed(ret: u64) -> bool {
+    ret > u64::MAX / 2
+}
+
+/// 发起一次 Linux 编号的系统调用（`syscall` 指令）。
+///
+/// 参数顺序是 Linux x86_64 约定（`rdi, rsi, rdx, r10`），返回值为
+/// `rax`——成功是结果，失败是负 errno 的补码（见 [`failed`]）。
+pub fn linux_syscall(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
+    let ret: u64;
+    // SAFETY: `syscall` 只覆盖 rcx（返回地址）与 r11（RFLAGS），内核入口
+    // 保存并恢复其余寄存器与用户栈，不会破坏调用者上下文
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") nr => ret,
+            in("rdi") a0,
+            in("rsi") a1,
+            in("rdx") a2,
+            in("r10") a3,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+/// `openat(AT_FDCWD, path, flags)`：路径自动补 NUL，失败返回负 errno。
+pub fn open(path: &[u8], flags: u64) -> u64 {
+    let mut buf = [0u8; 160];
+    if path.len() >= buf.len() {
+        return u64::MAX;
+    }
+    buf[..path.len()].copy_from_slice(path);
+    linux_syscall(257, AT_FDCWD, buf.as_ptr() as u64, flags, 0)
+}
+
+/// `read(fd, buf)`：返回读取字节数（0 = EOF），失败为负 errno。
+pub fn read(fd: u64, buf: &mut [u8]) -> u64 {
+    linux_syscall(0, fd, buf.as_mut_ptr() as u64, buf.len() as u64, 0)
+}
+
+/// `write(fd, bytes)`：fd 1/2 是控制台（屏幕 + 串口）。
+pub fn fd_write(fd: u64, bytes: &[u8]) -> u64 {
+    linux_syscall(1, fd, bytes.as_ptr() as u64, bytes.len() as u64, 0)
+}
+
+/// `close(fd)`。
+pub fn close(fd: u64) -> u64 {
+    linux_syscall(3, fd, 0, 0, 0)
+}
+
+/// `getdents64(fd, buf)`：把目录项写进缓冲区，返回字节数（0 = 读完）。
+pub fn getdents(fd: u64, buf: &mut [u8]) -> u64 {
+    linux_syscall(217, fd, buf.as_mut_ptr() as u64, buf.len() as u64, 0)
 }

@@ -9,7 +9,10 @@
 
 use core::panic::PanicInfo;
 
-use mhk_user::{Line, agents, exit, getpid, key_read, ps, spawn, wait_key, write};
+use mhk_user::{
+    Line, O_DIRECTORY, O_RDONLY, agents, close, exit, failed, fd_write, getdents, getpid, key_read,
+    open, ps, read, spawn, wait_key, write,
+};
 
 /// 单行命令的最大长度（超出部分丢弃）。
 const LINE_MAX: usize = 128;
@@ -17,6 +20,10 @@ const LINE_MAX: usize = 128;
 const LIST_MAX: usize = 512;
 /// `agents` 输出缓冲区大小。
 const AGENTS_MAX: usize = 512;
+/// 目录项缓冲区大小（一次 `getdents64` 的容量）。
+const DIRENTS_MAX: usize = 512;
+/// `cat` 单次读取块大小。
+const CAT_CHUNK: usize = 256;
 
 /// 程序入口。
 #[unsafe(no_mangle)]
@@ -99,6 +106,10 @@ fn run(line: &[u8]) {
     } else if cmd == b"echo" {
         write(trim(args));
         write(b"\n");
+    } else if cmd == b"ls" {
+        list_dir(trim(args));
+    } else if cmd == b"cat" {
+        cat_file(trim(args));
     } else if cmd == b"pid" {
         let mut out = Line::new();
         out.push(b"pid ").dec(getpid()).push(b"\n").flush();
@@ -118,6 +129,8 @@ fn help() {
     write(b"  ps            list processes\n");
     write(b"  agents        list kernel-space agents\n");
     write(b"  spawn <name>  start a ramdisk program (console/shell/hello)\n");
+    write(b"  ls [dir]      list a directory through the kernel VFS\n");
+    write(b"  cat <file>    print a file through the kernel VFS\n");
     write(b"  echo <text>   print text\n");
     write(b"  clear         clear the screen\n");
     write(b"  pid           print shell pid\n");
@@ -138,6 +151,79 @@ fn list_agents() {
     match agents(&mut buf) {
         Some(n) => write(&buf[..n]),
         None => write(b"agents: syscall failed\n"),
+    }
+}
+
+/// `ls [dir]`：目录项来自内核 VFS（Linux `getdents64`）。
+///
+/// 打头两行 / 每个条目都直接写到控制台，不经过 `Line` 的 192 字节上限：
+/// 目录条目再多也不会被静默截断。
+fn list_dir(args: &[u8]) {
+    let path: &[u8] = if args.is_empty() { b"/" } else { args };
+    let fd = open(path, O_RDONLY | O_DIRECTORY);
+    if failed(fd) {
+        write(b"ls: cannot open directory\n");
+        return;
+    }
+    write(b"ls ");
+    write(path);
+    write(b":\n");
+    let mut buf = [0u8; DIRENTS_MAX];
+    loop {
+        let n = getdents(fd, &mut buf);
+        if failed(n) || n == 0 {
+            break;
+        }
+        let n = n as usize;
+        let mut off = 0;
+        while off + 19 <= n {
+            // struct linux_dirent64：ino(8) off(8) reclen(2) type(1) name[]
+            let rec = u16::from_le_bytes([buf[off + 16], buf[off + 17]]) as usize;
+            if rec < 20 || off + rec > n {
+                break;
+            }
+            let raw = &buf[off + 19..off + rec];
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            let name = &raw[..end];
+            if !name.is_empty() && name != b"." && name != b".." {
+                write(b"  ");
+                write(name);
+                if buf[off + 18] == 4 {
+                    write(b"/"); // DT_DIR
+                }
+                write(b"\n");
+            }
+            off += rec;
+        }
+    }
+    close(fd);
+}
+
+/// `cat <file>`：逐块读取普通文件，原样写到 stdout（fd 1 = tty）。
+fn cat_file(args: &[u8]) {
+    if args.is_empty() {
+        write(b"usage: cat <file>\n");
+        return;
+    }
+    let fd = open(args, O_RDONLY);
+    if failed(fd) {
+        write(b"cat: cannot open file\n");
+        return;
+    }
+    let mut buf = [0u8; CAT_CHUNK];
+    let mut last = b'\n';
+    loop {
+        let n = read(fd, &mut buf);
+        if failed(n) || n == 0 {
+            break;
+        }
+        let chunk = &buf[..n as usize];
+        fd_write(1, chunk);
+        last = chunk[chunk.len() - 1];
+    }
+    close(fd);
+    if last != b'\n' {
+        write(b"\n");
     }
 }
 

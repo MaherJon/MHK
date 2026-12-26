@@ -5,6 +5,46 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.4.0] - 2026-12-26
+
+**主题：VFS 与 fd 表——只读 ramfs 接入 Linux ABI，glibc 的 `open`/`read`/`fstat`/`readdir` 真跑通。**
+
+### 新增
+
+- **只读 ramfs（`src/vfs`）**：编译期节点表（`/etc/motd`、`/readme.txt`、
+  `/bin/hello`、`/dev/{null,tty,console}`），目录项由路径推导（`/`、`/etc`、
+  `/bin`、`/dev`），路径规范化支持 `.`/`..`/重复斜杠；写普通文件返回 `EROFS`。
+  文本内容来自 `user/fs/`（`include_bytes!`），程序镜像复用 ramdisk 的同一份字节。
+- **每进程 fd 表**：`Process` 持有 `SpinLock<FdTable>`（32 项），进程创建即安装
+  0/1/2（0 只读 tty、1/2 只写 tty）；tty 读走键盘阻塞、写走控制台，
+  `/dev/null` 读 EOF、写丢弃。`read`/`write` 改为 fd 表驱动，不再是「只认
+  0/1/2」的硬编码。
+- **Linux 文件系统调用面**：`openat`/`open`/`close`/`read`/`pread64`/`lseek`/
+  `fstat`/`newfstatat`/`stat`/`getdents64`/`dup`/`dup2`/`dup3`/`fcntl`/
+  `access`/`faccessat`/`ioctl`（`TCGETS`/`TIOCGWINSZ`）/`getcwd`；`struct stat`
+  与 `linux_dirent64` 按 x86_64 布局填写，错误面覆盖 `ENOENT`/`EBADF`/`EISDIR`/
+  `ENOTDIR`/`EMFILE`/`EROFS`/`ENAMETOOLONG`。`.bss` 里的 stdio 因此拿到
+  字符设备 + `isatty` → stdout 自动**行缓冲**。
+- **glibc 验收程序 2（`user/glibc/filetest.c`）**：`open`/`fstat`/`read`/`isatty`/
+  `opendir`/`readdir`/`close`，外加「关闭后 `EBADF`」「缺失路径 `ENOENT`」；
+  `tests/linux-compat.sh` 逐条断言（含 `fstat` 大小、文件首行、目录项数量）。
+- **shell `ls` / `cat`**：用户态经 Linux ABI（`syscall` 指令 + 同一张 fd 表）访问
+  内核 VFS；集成测试注入按键断言目录项与文件内容。
+
+### 变更
+
+- `git`/构建：`make glibc-hello` 一次产出 `glibc-hello` 与 `glibc-filetest`；
+  `make linux-compat` 同时验收启动面与 VFS/fd 表。
+- 文档：三份 README 新增「文件系统与 fd 表（VFS）」章节、启动顺序与路线图
+  （S2a 完成、S2b 需先补双向 IPC）。
+
+### 已知边界
+
+- 文件系统只读：`O_CREAT` 返回 `EROFS`，没有块设备与写回路径。
+- 没有 cwd（相对路径按根解释）、没有 `fork`/`execve`、没有信号投递。
+- tty 是原始模式：`read` 逐字节返回、无行规程与回显，`TCGETS` 如实报 0 标志位。
+- `S2b`（用户态文件服务）仍需要先补双向 IPC：用户态目前只有 `ipc_recv`/`wait`。
+
 ## [0.3.0] - 2026-12-26
 
 **主题：GNU 兼容——主机 gcc 静态链接的真实 glibc 程序在本内核跑通。**

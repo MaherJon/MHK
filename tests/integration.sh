@@ -84,7 +84,11 @@ type_line() {
     local text=$1 i key
     for (( i = 0; i < ${#text}; i++ )); do
         key=${text:i:1}
-        [[ $key == ' ' ]] && key=spc
+        case $key in
+            ' ') key=spc ;;
+            '/') key=slash ;;
+            '.') key=dot ;;
+        esac
         printf 'sendkey %s\n' "$key" >&"$QIN"
         sleep 0.12
     done
@@ -92,7 +96,7 @@ type_line() {
     sleep 0.6
 }
 
-echo "[1/4] 等待 shell 提示符（帧缓冲终端 / ring3 用户进程）"
+echo "[1/5] 等待 shell 提示符（帧缓冲终端 / ring3 用户进程）"
 if ! wait_for "MHK>"; then
     echo "  FAIL ${BOOT_TIMEOUT}s 内没有出现 shell 提示符，串口尾部：" >&2
     tail -n 20 "$LOG" >&2
@@ -104,7 +108,7 @@ expect "[console-user] message, 29 bytes: Hello World (via IPC channel)" "IPC �
 expect "[console-user] message, 4096 bytes: zero-copy payload" "共享帧零拷贝载荷到达用户态"
 expect "[shell] init process running in ring3, pid 2" "shell 作为用户态 init 启动"
 
-echo "[2/4] 内核态 agent 运行时（自检 / 演示 / 定时唤醒）"
+echo "[2/5] 内核态 agent 运行时（自检 / 演示 / 定时唤醒）"
 expect "[agent] runtime ready (kernel-space, no userspace dependency)" "agent 运行时在内核态就绪"
 expect "[agent] selftest: 14/14 checks passed" "内核态 agent 自检全部通过"
 if ! wait_for "[agent] demo done:" 60; then
@@ -123,7 +127,7 @@ reject "FAILED" "自检没有失败项"
 reject "[agent] fault" "agent 没有故障终止"
 reject "PANIC" "内核没有 panic"
 
-echo "[3/4] 注入按键：ps / agents"
+echo "[3/5] 注入按键：ps / agents"
 type_line "ps"
 if ! wait_for "2 shell" 30; then
     echo "  FAIL ps 没有列出进程表" >&2
@@ -141,7 +145,7 @@ fi
 expect "id name state pc" "agents 表头"
 expect "pulse" "agents 列出定时唤醒的 pulse agent"
 
-echo "[4/4] 注入按键：spawn hello"
+echo "[4/5] 注入按键：spawn hello"
 type_line "spawn hello"
 if ! wait_for "exited from ring3 with code 0" 60; then
     echo "  FAIL hello 没有按预期退出" >&2
@@ -150,6 +154,23 @@ fi
 expect 'spawned `hello` as pid 3' "spawn 返回新进程 pid"
 expect "[hello] started in ring3, pid 3" "hello 在自己的地址空间里运行"
 expect "exited from ring3 with code 0" "hello 以退出码 0 结束"
+
+echo "[5/5] 注入按键：ls / cat（内核 VFS + fd 表，Linux ABI）"
+type_line "ls /etc"
+if ! wait_for "ls /etc:" 30; then
+    echo "  FAIL ls 没有列出目录" >&2
+    FAILURES=$((FAILURES + 1))
+fi
+expect "  motd" "ls 通过 getdents64 列出 /etc/motd"
+
+type_line "cat /etc/motd"
+if ! wait_for "Welcome to MHK (MAHE Kernel)." 30; then
+    echo "  FAIL cat 没有输出文件内容" >&2
+    FAILURES=$((FAILURES + 1))
+fi
+expect "read-only ramfs" "cat 读出的内容来自内核 ramfs"
+reject "ls: cannot open directory" "ls 没有打开失败"
+reject "cat: cannot open file" "cat 没有打开失败"
 
 if (( FAILURES > 0 )); then
     echo "集成测试失败：$FAILURES 项未通过" >&2

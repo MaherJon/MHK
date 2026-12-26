@@ -14,6 +14,7 @@ use crate::memory::paging::{self, AddressSpace};
 use crate::sync::spinlock::SpinLock;
 use crate::task::scheduler;
 use crate::task::thread::{ThreadId, UserEntry};
+use crate::vfs::FdTable;
 
 pub mod elf;
 pub mod ramdisk;
@@ -39,12 +40,19 @@ pub struct Process {
     pub id: ProcessId,
     pub name: &'static str,
     address_space: AddressSpace,
+    /// 文件描述符表：fd 属于进程，不随线程私有。
+    fds: SpinLock<FdTable>,
 }
 
 impl Process {
     /// 进程的地址空间（映射用户页的入口）。
     pub fn address_space(&self) -> &AddressSpace {
         &self.address_space
+    }
+
+    /// 进程的文件描述符表（`open/read/close` 等系统调用的落脚点）。
+    pub fn fds(&self) -> &SpinLock<FdTable> {
+        &self.fds
     }
 
     /// 进程地址空间的 L4 物理帧（交给调度器切 CR3）。
@@ -73,6 +81,9 @@ static REGISTRY: SpinLock<Registry> = SpinLock::new(Registry {
 /// 之间不产生嵌套加锁顺序。
 pub fn create(name: &'static str) -> &'static Process {
     let address_space = AddressSpace::new().expect("process: out of frames for address space");
+    let mut fds = FdTable::new();
+    // 每个进程都从同一套标准流起步：0 = tty 只读，1/2 = tty 只写
+    fds.init_stdio();
     let id = {
         let mut r = REGISTRY.lock_irqsave();
         let id = ProcessId(r.next_id);
@@ -83,10 +94,11 @@ pub fn create(name: &'static str) -> &'static Process {
         id,
         name,
         address_space,
+        fds: SpinLock::new(fds),
     }));
     REGISTRY.lock_irqsave().processes.push(process);
     log::info!(
-        "process created: {} (pid {}, l4 {:#x})",
+        "process created: {} (pid {}, l4 {:#x}, fds 0/1/2)",
         name,
         id.0,
         process.l4_frame().start_address().as_u64()

@@ -1,0 +1,5 @@
+Welcome to MHK (MAHE Kernel).
+
+This file lives in the kernel's read-only ramfs and is served through a
+per-process file descriptor table: real open/read/fstat/getdents64 on the
+Linux ABI, and shell `ls`/`cat` through the same table.

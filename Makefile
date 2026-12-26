@@ -16,6 +16,9 @@ user:
 
 ## Linux ABI 验收程序：用**主机 gcc** 静态链接真实 glibc。
 ##
+## hello 只验证启动面（auxv/TLS/brk/mmap）；filetest 验证内核 VFS + fd 表
+## （open/read/fstat/isatty/opendir/readdir/close）。
+##
 ## 基址必须是 0x20000000（512 MiB）：静态 glibc 是 32 位小代码模型，
 ## 链接地址必须落在 4 GiB 以下（R_X86_64_32 绝对重定位），同时又要避开
 ## 内核镜像所在的低端地址。内核只按 PT_LOAD 建立映射，不做重定位，
@@ -24,7 +27,9 @@ glibc-hello:
 	@mkdir -p target/linux
 	gcc -static -no-pie -O2 -s -Wl,-Ttext-segment=0x20000000 \
 		-o target/linux/glibc-hello user/glibc/hello.c
-	@ls -l target/linux/glibc-hello
+	gcc -static -no-pie -O2 -s -Wl,-Ttext-segment=0x20000000 \
+		-o target/linux/glibc-filetest user/glibc/filetest.c
+	@ls -l target/linux/glibc-hello target/linux/glibc-filetest
 
 ## 类型检查（最快的内环反馈）
 check: user
