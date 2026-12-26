@@ -242,6 +242,21 @@ filetest: missing path fd=-1 errno=2
   `ipc_recv`/`wait`，没有发送方向的系统调用，所以这一版把 VFS 放在内核里，
   并在路线图里保留 S2b。
 
+### glibc 阶段收尾（0.4.0）
+
+GNU 兼容的阶段性目标到此完成：静态 glibc 程序能在 ring3 启动（0.3.0），
+并能通过只读 VFS 与 fd 表打开、读取、`fstat`、`readdir` 文件（0.4.0）。
+下面这些**明确留给后续阶段**，不在本阶段内继续扩展：
+
+- 信号：`rt_sigaction`/`rt_sigprocmask`/`sigaltstack` 只记录、不投递；
+- 进程：没有 `fork`/`vfork`/`clone`/`execve`/`wait4`，不能拉起子进程；
+- 文件：只读（`EROFS`），没有块设备、管道、socket、`/proc`、`statx`；
+- 调度：`futex` 在单线程下直接放行，没有真正的线程等待语义。
+
+下一步不从 x86_64 继续加系统调用，而是开启硬件阶段：**AArch64 后端与
+Redmi Note 5A（MSM8917）真机启动**，使用 `fastboot boot` 临时启动不改分区，
+首个里程碑是屏幕点亮。
+
 ## 快速开始
 
 前置：`rustup`、`qemu-system-x86_64`、`git`。

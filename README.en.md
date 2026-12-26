@@ -273,6 +273,21 @@ Boundaries (kept in code, not papered over in prose):
   user space currently only has `ipc_recv`/`wait`, so this release keeps the VFS in
   the kernel and leaves S2b on the roadmap.
 
+### Closing out the glibc stage (0.4.0)
+
+The staged GNU-compatibility goal is reached: a static glibc program starts in ring3
+(0.3.0) and can open, read, `fstat` and `readdir` files through the read-only VFS and
+its fd table (0.4.0). The following are **explicitly deferred** to later stages:
+
+- signals: `rt_sigaction`/`rt_sigprocmask`/`sigaltstack` are recorded, not delivered;
+- processes: no `fork`/`vfork`/`clone`/`execve`/`wait4`, so no child processes;
+- files: read-only (`EROFS`), no block device, pipes, sockets, `/proc` or `statx`;
+- scheduling: `futex` is a no-op for single-threaded programs, there is no real wait.
+
+The next step does not add more x86_64 system calls. It starts the hardware stage:
+an **AArch64 backend and a physical boot on the Redmi Note 5A (MSM8917)**, using
+`fastboot boot` (no partition writes); the first milestone is lighting up the display.
+
 ## Quick start
 
 Prerequisites: `rustup`, `qemu-system-x86_64`, `git`.
