@@ -22,10 +22,38 @@ global_asm!(
     "push rdx",
     "push rdi",
     "iretq",
+    // Linux ABI 专用入口：先把 iret 帧压好，再把通用寄存器全部清零，
+    // 复刻 execve 的「全新进程」语义（glibc 的 _start 依赖 rdx == 0
+    // 表示没有动态链接器；其它寄存器为 0 也是 Linux 的实际行为）
+    ".globl enter_user_mode_zeroed_raw",
+    ".type enter_user_mode_zeroed_raw, @function",
+    "enter_user_mode_zeroed_raw:",
+    "push rcx",
+    "push rsi",
+    "push 0x202",
+    "push rdx",
+    "push rdi",
+    "xor eax, eax",
+    "xor ebx, ebx",
+    "xor ecx, ecx",
+    "xor edx, edx",
+    "xor esi, esi",
+    "xor edi, edi",
+    "xor ebp, ebp",
+    "xor r8d, r8d",
+    "xor r9d, r9d",
+    "xor r10d, r10d",
+    "xor r11d, r11d",
+    "xor r12d, r12d",
+    "xor r13d, r13d",
+    "xor r14d, r14d",
+    "xor r15d, r15d",
+    "iretq",
 );
 
 unsafe extern "C" {
     fn enter_user_mode_raw(entry: u64, stack_top: u64, cs: u64, ss: u64) -> !;
+    fn enter_user_mode_zeroed_raw(entry: u64, stack_top: u64, cs: u64, ss: u64) -> !;
 }
 
 /// 进入 ring3，从 `entry` 开始执行，用户栈顶为 `stack_top`。
@@ -44,4 +72,19 @@ pub unsafe fn enter_user_mode(entry: VirtAddr, stack_top: VirtAddr) -> ! {
     let cs = cs.0 as u64 | 3;
     let ss = ss.0 as u64 | 3;
     unsafe { enter_user_mode_raw(entry.as_u64(), stack_top.as_u64(), cs, ss) }
+}
+
+/// 以 **Linux `execve` 语义**进入 ring3：通用寄存器全部清零。
+///
+/// 静态 glibc 的 `_start` 把 `rdx` 当作「动态链接器给的 rtld_fini」，
+/// 非零会在退出时跳到野地址；Linux 内核在 execve 时清零全部通用寄存器，
+/// 这里照做。
+///
+/// # Safety
+/// 同 [`enter_user_mode`]。
+pub unsafe fn enter_user_mode_zeroed(entry: VirtAddr, stack_top: VirtAddr) -> ! {
+    let (cs, ss) = gdt::user_selectors();
+    let cs = cs.0 as u64 | 3;
+    let ss = ss.0 as u64 | 3;
+    unsafe { enter_user_mode_zeroed_raw(entry.as_u64(), stack_top.as_u64(), cs, ss) }
 }

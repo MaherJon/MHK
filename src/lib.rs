@@ -8,6 +8,7 @@
 //! - `process`  ：进程对象（独立地址空间）
 //! - `ipc`      ：基于消息传递的 Channel（微内核服务间通信）
 //! - `syscall`  ：`int 0x80` 系统调用入口与分发（用户态陷入内核）
+//! - `linux`    ：Linux ABI 兼容层（`syscall` 入口 + Linux 编号，跑真实 glibc）
 //! - `server`   ：运行在消息循环上的服务（示例：控制台服务）
 //! - `agent`    ：内核态 agent 运行时（调度/生命周期/字节码执行/状态维护）
 //! - `utils`    ：日志与 panic 处理
@@ -21,6 +22,7 @@ extern crate alloc;
 pub mod agent;
 pub mod arch;
 pub mod ipc;
+pub mod linux;
 pub mod memory;
 pub mod process;
 pub mod server;

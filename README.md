@@ -2,7 +2,7 @@
 
 [中文](README.md) | [English](README.en.md) | [Русский](README.ru.md)
 
-> 当前版本：**0.2.1** · 许可证：GPL-3.0-only · 平台：x86_64（`no_std`，纯 Rust）
+> 当前版本：**0.3.0** · 许可证：GPL-3.0-only · 平台：x86_64（`no_std`，纯 Rust）
 
 MAHE 品牌的 x86_64 微内核。设计目标：内核只保留**地址空间、线程、IPC**这三件
 不可回避的事，其余能力（控制台、驱动、文件系统）以服务形式运行在消息循环上。
@@ -121,8 +121,10 @@ Created --start--> Ready --dispatch--> Running --+-- 时间片用完 --> Ready
 - **陷入方式**：`int 0x80`（复用 IDT，门 DPL=3）。汇编桩完整保存 15 个通用寄存器
   后开中断再分发——否则 syscall 内的自旋锁会与「持锁被抢占」的线程单核死锁。
 - **隔离**：每个进程一套 L4 页表；`AddressSpace::new` 复制内核高半区与低半区的
-  内核表项，用户映射固定在 16~32 TiB（L4 索引 32）且带 `USER_ACCESSIBLE`，
-  因此不会被复制进别的进程；调度器在切换前改写 CR3。
+  内核表项，用户映射带 `USER_ACCESSIBLE`，因此不会被复制进别的进程；调度器在
+  切换前改写 CR3。用户区间覆盖 `0x1000_0000..0x2000_0000_0000`（256 MiB~32 TiB）：
+  低半区与内核共享上层页表，映射时按「写时克隆」把途经的 L3/L2/L1 表私有化，
+  内核自己的页表不会被用户页污染。
 
 | 号 | 调用 | 说明 |
 |---|---|---|
@@ -159,6 +161,44 @@ Created --start--> Ready --dispatch--> Running --+-- 时间片用完 --> Ready
   `switch_context` 全程关中断——这段时间 `running` 已指向下一个线程但 CPU
   还站在当前栈上，若被抢占会让两个线程共用一套栈。
 
+## Linux ABI 兼容（GCC / glibc）
+
+本内核能直接运行**主机 gcc 静态链接的真实 glibc 程序**（`gcc -static -no-pie`），
+而不是自己编的「兼容测试桩」。为此新增了与 `int 0x80` 并存的第二条陷入路径：
+
+- **入口**：打开 `EFER.SCE`，`LSTAR` 指向 `linux_syscall_entry`，`SFMASK`
+  清 `IF/TF/DF/AC/NT`。`syscall` 不切栈，入口把用户 `rsp` 存到全局、换成该
+  线程的内核栈顶（调度器每次切换前写好）；返回走 `iretq` 而不是 `sysretq`
+  （后者要求 GDT 里 user data 紧邻 STAR 基址 +8，收益不值这个约束）。
+- **ABI**：Linux 编号 + 负 errno；参数为 `rdi, rsi, rdx, r10, r8, r9`。
+  已实现 `read`/`write`/`writev`、`mmap`/`munmap`/`mprotect`、`brk`、
+  `arch_prctl`（`FS` 基址 = 线程 TLS）、`clock_gettime`/`nanosleep`、
+  `uname`/`getpid`/`gettid`、`rt_sig*`（记录但不投递）、`futex`（单线程直接放行）、
+  `exit_group` 等。
+- **进程初始状态**：ELF 装载后按 Linux 约定铺栈——`argc/argv/envp` 与 `auxv`
+  （`AT_PAGESZ`/`AT_PHDR`/`AT_PHENT`/`AT_PHNUM`/`AT_ENTRY`/`AT_RANDOM`/
+  `AT_EXECFN`/`AT_PLATFORM`/`AT_CLKTCK` 等），进入 ring3 前清零通用寄存器
+  （`execve` 语义，glibc 的 `_start` 依赖 `rdx == 0`）。
+- **低地址装载**：32 位小代码模型的静态程序必须链接在 4 GiB 以下，因此
+  `glibc-hello` 链接在 `0x2000_0000`（512 MiB），落在低地址用户区；页表隔离
+  由「共享表写时克隆」保证（见上一节的隔离说明）。
+- **SSE**：宿主 glibc 会生成 `movd`/`movaps`，内核启动时置 `CR4.OSFXSR |
+  OSXMMEXCPT`、清 `CR0.EM/TS`，否则用户态 SSE 指令直接 #UD。
+
+验收（`make linux-compat`，无头 QEMU）：
+
+```text
+[INFO ] linux ABI ready (syscall entry 0x309680, low user base 0x10000000, SFMASK 0x47700)
+[INFO ] glibc hello running via linux ABI (pid 3, image 672192 bytes)
+[INFO ] [linux] first syscall: nr=12 rip=0x200214db, rsp=0x1fffffffee20
+hello from glibc (pid=3)
+[INFO ] [linux] thread 4 exited from ring3 with code 0
+```
+
+脚本还断言串口里**不出现** `[linux] unknown syscall`、`EXCEPTION:` 与 `PANIC`
+——兼容层不允许靠「吞掉错误」蒙混过关。尚未实现的部分（真正的信号投递、
+`fork`/`execve`、文件系统）一律显式返回 `-ENOSYS`/`-ENOENT` 并在串口告警。
+
 ## 快速开始
 
 前置：`rustup`、`qemu-system-x86_64`、`git`。
@@ -186,6 +226,8 @@ make run                                                    # 构建并在 QEMU 
 | `make selftest` | 启动两个忙循环线程，验证中断内抢占 |
 | `make ipc-selftest` | 验证注册表/阻塞通道/超时/睡眠式 Mutex |
 | `make test` | 无头 QEMU 集成测试（注入按键、断言串口标记） |
+| `make glibc-hello` | 用主机 gcc 静态链接 glibc 验收程序（`target/linux/glibc-hello`） |
+| `make linux-compat` | Linux ABI 验收：glibc 程序在 ring3 跑通并正常退出 |
 | `make bench` | 微基准（release 镜像）：syscall 往返、上下文切换、agent 指令吞吐 |
 | `make version-check` | 校验 Cargo/README/CHANGELOG 的版本号一致 |
 | `make fmt` / `make lint` | 格式检查 / Clippy（内核 + 用户程序） |
@@ -227,6 +269,10 @@ shell 线程（`pending_wakes` 保证「唤醒早于挂起」不丢事件）。
 agent 演示与定时唤醒、`ps`/`agents` 输出、`spawn hello` 的退出码；同时断言
 日志里不出现 `FAILED` / `[agent] fault` / `PANIC`。
 
+Linux 兼容性验收（`make linux-compat`）单独跑一份带 `linux-compat` 特性的镜像：
+断言 glibc 的输出、`brk` 起点登记、正常退出码，并**拒绝**任何未知系统调用与
+CPU 异常（见上一节）。
+
 微基准（`make bench`，release 镜像，单位 TSC 周期，仅比较数量级；数值随机器浮动）：
 
 ```text
@@ -248,6 +294,7 @@ src/
   agent/         agent.rs vm.rs sched.rs demo.rs bench.rs
   sync/          spinlock.rs waitqueue.rs mutex.rs
   syscall/       mod.rs（int 0x80 桩与分发）
+  linux/         mod.rs entry.rs stack.rs（Linux ABI：syscall 入口/分发/初始栈）
   server/        console_server.rs
   utils/         console.rs framebuffer.rs logger.rs panic.rs
 user/                        用户态程序包（no_std，自成 workspace）
@@ -257,7 +304,8 @@ user/                        用户态程序包（no_std，自成 workspace）
   src/bin/hello.rs           最小示例程序
   user.ld                    链接脚本（基址 = USER_PROGRAM_BASE）
   x86_64-user.json           用户态目标规格
-tests/               无头 QEMU 集成测试与基准脚本
+  glibc/hello.c              Linux ABI 验收程序（主机 gcc 静态链接 glibc）
+tests/               无头 QEMU 集成测试（integration.sh）与 Linux 兼容验收（linux-compat.sh）
 .github/workflows/   CI（构建/格式/Clippy/集成测试/基准/版本校验/发布）
 x86_64-blog_os.json  内核目标规格（no_std、软浮点、关闭 redzone）
 .cargo/config.toml   build-std、json target、QEMU runner
@@ -267,8 +315,8 @@ x86_64-blog_os.json  内核目标规格（no_std、软浮点、关闭 redzone）
 
 1. 同步版本号：内核与用户程序 `Cargo.toml`、三份 README 的「当前版本」、
    `CHANGELOG.md` 的新条目；`make version-check` 校验一致性。
-2. 全量验证：`make user` → `make fmt` → `make lint` → `make test` → `make bench`
-   （可选 `make selftest` / `make ipc-selftest`）。
+2. 全量验证：`make user` → `make fmt` → `make lint` → `make test` →
+   `make linux-compat` → `make bench`（可选 `make selftest` / `make ipc-selftest`）。
 3. 打 tag：`v<主>.<次>.<修订>`（如 `v0.2.0`），CI 校验 tag 与 `Cargo.toml`
    版本一致，并构建 release 镜像归档为构建产物。
 
@@ -281,7 +329,10 @@ x86_64-blog_os.json  内核目标规格（no_std、软浮点、关闭 redzone）
 - [x] **P4 可观测/生态**：帧缓冲终端、用户态 shell/init、无头集成测试与微基准
 - [x] **P5 能力下沉**：内核态 agent 运行时（调度/生命周期/字节码执行/状态维护）、
   三语文档、CI 发布门禁、0.2.0 发布
-- [ ] **P6 计划**：agent 能力位与配额、进程崩溃隔离与重启、SMP 支持
+- [x] **P6 GNU 兼容**：Linux ABI 兼容层——`syscall` 入口、Linux 编号与 errno、
+  `auxv`/TLS/`brk`/匿名 `mmap`、低地址用户映射写时克隆、SSE 使能；
+  主机 gcc 静态链接的**真实 glibc 程序**在 ring3 跑通并正常退出（0.3.0）
+- [ ] **P7 计划**：agent 能力位与配额、进程崩溃隔离与重启、SMP 支持
 
 ### 用户态 shell 与 POSIX 兼容路线
 
@@ -293,11 +344,13 @@ x86_64-blog_os.json  内核目标规格（no_std、软浮点、关闭 redzone）
 |---|---|---|
 | **S1 shell 2.0** | 管道、输入/输出重定向、`;`/`&&` 串联、环境变量、历史与行编辑、`cd`/`ls`；仍是 ring3 Rust，文件操作经 IPC 交给文件服务 | 现有 IPC + `spawn` |
 | **S2 VFS 服务 + fd 表** | 文件/目录抽象、`/dev` 节点（tty、null）、内核只保留 `fd → 端点` 转发，文件能力留在用户态服务 | S1 |
-| **S3 POSIX 子集** | musl 移植（`open`/`stat`/`mmap`/`ioctl`/`fork`/`execve`/`wait4`/`signal` 等）、tty/termios、僵尸进程回收；先跑通 `ash`/`busybox` | S2 + 信号投递 |
+| **S3 POSIX 子集** | 在已跑通的 Linux ABI 之上补 `open`/`stat`/`ioctl`/`fork`/`execve`/`wait4`/`signal` 与 tty/termios、僵尸回收；先跑通 `ash`/`busybox` | S2 + 信号投递 |
 | **S4 真正的 bash** | 在 S3 之上补齐 readline 细节与作业控制（进程组、`SIGTSTP`/`SIGCONT`、`tcsetpgrp`） | S3 |
 
-取舍：S1/S2 把「服务化文件」和「shell 体验」做扎实，S3 用 `ash` 验证 ABI 正确性并控制
-libc 暴露面，最后才引入 bash——否则会在同时调试文件系统、信号和 readline 三个未知量。
+取舍：S1/S2 把「服务化文件」和「shell 体验」做扎实，S3 先让静态 libc 程序在
+现有 ABI 上跑起来（0.3.0 已完成 `syscall`/`auxv`/TLS/`brk`/`mmap` 这一层），
+再用 `ash` 验证 ABI 正确性并控制 libc 暴露面，最后才引入 bash——否则会在同时调试
+文件系统、信号和 readline 三个未知量。
 S1–S4 只在用户态与 IPC 边界上扩展，不破坏微内核「内核只做地址空间/线程/IPC/agent」的边界。
 
 ## 许可证

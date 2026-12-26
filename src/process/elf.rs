@@ -11,7 +11,7 @@ use x86_64::structures::paging::{PageSize, PageTableFlags, PhysFrame, Size4KiB};
 
 use crate::memory::frame_allocator::alloc_frame;
 use crate::memory::paging;
-use crate::process::{Process, USER_PROGRAM_BASE, USER_STACK_TOP};
+use crate::process::{Process, USER_STACK_TOP};
 
 /// ELF 魔数（`\x7fELF`）。
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
@@ -56,6 +56,14 @@ pub struct Image {
     pub entry: VirtAddr,
     /// 已装载的页数（诊断用）。
     pub pages: usize,
+    /// 程序头表在内存中的地址（`e_phoff` 相对装载基址；Linux 的 `AT_PHDR`）。
+    pub phdr: u64,
+    /// 程序头表项大小（`e_phentsize`）。
+    pub phentsize: u16,
+    /// 程序头表项数量（`e_phnum`）。
+    pub phnum: u16,
+    /// 所有 `PT_LOAD` 段覆盖到的最高虚拟地址（页对齐前），用作 `brk` 起点。
+    pub end: u64,
 }
 
 /// 一个 `PT_LOAD` 段的摘要。
@@ -95,7 +103,7 @@ pub fn load(process: &Process, image: &[u8]) -> Result<Image, Error> {
     let mut frames: Vec<(u64, PhysFrame<Size4KiB>)> = Vec::with_capacity(pages.len());
     for &(addr, exec) in &pages {
         let frame = alloc_frame().ok_or(Error::OutOfMemory)?;
-        zero_frame(frame)?;
+        paging::zero_frame(frame);
         let extra = if exec {
             PageTableFlags::empty()
         } else {
@@ -134,6 +142,18 @@ pub fn load(process: &Process, image: &[u8]) -> Result<Image, Error> {
         }
     }
 
+    // 装载基址 = 最低段的「虚拟地址 - 文件偏移」；程序头表就落在这里 + e_phoff
+    // （Linux 的 auxv 需要 AT_PHDR 指向已映射的只读页）
+    let load_base = segments
+        .iter()
+        .min_by_key(|s| s.vaddr)
+        .map(|s| s.vaddr - s.offset)
+        .unwrap_or(0);
+    let end = segments
+        .iter()
+        .map(|s| s.vaddr + s.memsz)
+        .max()
+        .unwrap_or(header.entry);
     log::info!(
         "process `{}` loaded: entry {:#x}, {} segment(s), {} page(s)",
         process.name,
@@ -144,6 +164,10 @@ pub fn load(process: &Process, image: &[u8]) -> Result<Image, Error> {
     Ok(Image {
         entry: VirtAddr::new(header.entry),
         pages: frames.len(),
+        phdr: load_base + header.phoff,
+        phentsize: header.phentsize,
+        phnum: header.phnum,
+        end,
     })
 }
 
@@ -202,23 +226,15 @@ impl Header {
                 memsz: u64_at(ph, 40).ok_or(Error::BadProgramHeaders)?,
                 exec: flags & PF_X != 0,
             };
-            // 段必须整段落在 [USER_PROGRAM_BASE, USER_STACK_TOP) 内：
-            // 越界的段会覆盖用户栈或（更糟）内核映射
-            if seg.vaddr < USER_PROGRAM_BASE || seg.vaddr + seg.memsz > USER_STACK_TOP {
+            // 段必须整段落在用户区间 [USER_SPACE_LOW_BASE, USER_STACK_TOP) 内：
+            // 越界的段会覆盖内核镜像/引导栈或用户栈
+            if seg.vaddr < paging::USER_SPACE_LOW_BASE || seg.vaddr + seg.memsz > USER_STACK_TOP {
                 return Err(Error::SegmentOutOfRange);
             }
             segments.push(seg);
         }
         Ok(segments)
     }
-}
-
-/// 把一帧清零（bss 与未写满的尾部都依赖这一点）。
-fn zero_frame(frame: PhysFrame<Size4KiB>) -> Result<(), Error> {
-    let dst = phys_addr_of(frame)?;
-    // SAFETY: 帧由分配器独占分配，整页可写
-    unsafe { core::ptr::write_bytes(dst.as_mut_ptr::<u8>(), 0, Size4KiB::SIZE as usize) };
-    Ok(())
 }
 
 /// 物理帧起始地址对应的全量映射虚拟地址。

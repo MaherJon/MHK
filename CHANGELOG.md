@@ -5,6 +5,45 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.0] - 2026-12-26
+
+**主题：GNU 兼容——主机 gcc 静态链接的真实 glibc 程序在本内核跑通。**
+
+### 新增
+
+- **Linux ABI 兼容层（`src/linux`）**，与既有 `int 0x80`（MHK 自有 ABI）并存：
+  - `syscall` 指令入口：`EFER.SCE` + `LSTAR` + `SFMASK`（清 `IF/TF/DF/AC/NT`），
+    入口保存用户 `rsp` 并切到本线程内核栈；返回用 `iretq` 构造 5 元组帧，
+    不依赖 `sysretq` 的 GDT 段序约束。
+  - Linux 系统调用编号与负 errno：`read`/`write`/`writev`、`mmap`/`munmap`/
+    `mprotect`、`brk`、`arch_prctl`（`ARCH_SET_FS`/`GET_FS`）、
+    `clock_gettime`/`gettimeofday`/`nanosleep`、`uname`、`getpid`/`gettid`/
+    `getppid`、`rt_sigaction`/`rt_sigprocmask`/`sigaltstack`（记录不投递）、
+    `futex`（单线程直接放行）、`getrandom`、`sched_getaffinity`、
+    `getrlimit`/`prlimit64`、`exit`/`exit_group`。
+  - 线程新增 `fs_base`：`arch_prctl` 写入并记账到线程对象，调度器切换线程时
+    恢复 `IA32_FS_BASE`，被抢占的 TLS 指针不会串到别的进程。
+  - 进程初始栈按 Linux 约定构造：`argc`/`argv`/`envp`/`auxv`
+    （`AT_PAGESZ`/`AT_PHDR`/`AT_PHENT`/`AT_PHNUM`/`AT_ENTRY`/`AT_RANDOM`/
+    `AT_EXECFN`/`AT_PLATFORM`/`AT_CLKTCK` 等），入 ring3 前清零通用寄存器。
+- **低地址用户映射**：用户区间扩展到 `0x1000_0000`（256 MiB）起。低半区的
+  L3/L2/L1 与内核启动地址空间共享，`AddressSpace::map_user_page` 在触达共享
+  表时先**克隆**成私有，内核页表不会被用户页污染；新增
+  `unmap_user_page`/`protect_user_page`。
+- **ELF 加载器**：`Image` 暴露 `AT_PHDR`/`phentsize`/`phnum`/装载末尾，
+  段范围校验改为「用户区 + 不与内核头部重叠」。
+- **SSE 使能**：启动时置 `CR4.OSFXSR|OSXMMEXCPT`、清 `CR0.EM/TS`，
+  否则宿主 glibc 的 `movd`/`movaps` 在 ring3 触发 #UD。
+- 构建与验收：`make glibc-hello`（主机 gcc `-static -no-pie` 链接 512 MiB 基址）、
+  `make linux-compat`（`linux-compat` 特性 + 无头 QEMU 断言：glibc 输出、
+  `brk` 登记、退出码 0，并拒绝未知系统调用/CPU 异常/panic）。
+
+### 已知边界
+
+- 没有文件系统：`open`/`openat`/`stat`/`readlinkat` 返回 `-ENOENT`，
+  `ioctl(TCGETS)` 返回 `-ENOTTY`（stdio 因此全缓冲，退出时刷新）。
+- 没有信号投递与 `fork`/`execve`/`wait4`：相关调用记录后返回成功或 `-ENOSYS`。
+
 ## [0.2.1] - 2026-12-19
 
 **主题：打磨演示噪声，补齐 shell/POSIX 路线图。**
@@ -81,6 +120,7 @@
   用户态 shell/init（`ps` / `spawn` / `echo` / `clear` / `pid`）、
   无头 QEMU 集成测试。
 
+[0.3.0]: https://github.com/MaherJon/MHK/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/MaherJon/MHK/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/MaherJon/MHK/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/MaherJon/MHK/releases/tag/v0.1.0

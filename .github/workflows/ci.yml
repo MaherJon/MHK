@@ -71,6 +71,10 @@ jobs:
       - name: Integration test (headless QEMU)
         run: make test
 
+      # Linux ABI 验收：用主机 gcc 静态链接真实 glibc，在 ring3 跑通并断言退出码
+      - name: Linux ABI compatibility (headless QEMU)
+        run: make linux-compat
+
       - name: Benchmarks (headless QEMU, release image)
         run: make bench
 

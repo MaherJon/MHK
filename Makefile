@@ -4,7 +4,7 @@
 TARGET   := x86_64-blog_os.json
 VERSION  := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
 
-.PHONY: all user check build release run debug selftest ipc-selftest test bench version-check fmt lint clean
+.PHONY: all user glibc-hello check build release run debug selftest ipc-selftest test linux-compat bench version-check fmt lint clean
 
 all: build
 
@@ -13,6 +13,18 @@ all: build
 ## 都必须先跑这一步，否则内核编译会因找不到文件而失败。
 user:
 	cd user && cargo build --release
+
+## Linux ABI 验收程序：用**主机 gcc** 静态链接真实 glibc。
+##
+## 基址必须是 0x20000000（512 MiB）：静态 glibc 是 32 位小代码模型，
+## 链接地址必须落在 4 GiB 以下（R_X86_64_32 绝对重定位），同时又要避开
+## 内核镜像所在的低端地址。内核只按 PT_LOAD 建立映射，不做重定位，
+## 因此这里的链接地址就是运行地址。
+glibc-hello:
+	@mkdir -p target/linux
+	gcc -static -no-pie -O2 -s -Wl,-Ttext-segment=0x20000000 \
+		-o target/linux/glibc-hello user/glibc/hello.c
+	@ls -l target/linux/glibc-hello
 
 ## 类型检查（最快的内环反馈）
 check: user
@@ -53,6 +65,13 @@ test: user
 	touch src/main.rs
 	cargo bootimage
 	bash tests/integration.sh
+
+## Linux ABI 验收：主机 gcc 静态链接的 glibc 程序在 ring3 跑通
+## （syscall 指令 + Linux 编号 + TLS + brk/mmap，见 src/linux/）
+linux-compat: glibc-hello user
+	touch src/main.rs
+	cargo bootimage --features linux-compat
+	bash tests/linux-compat.sh
 
 ## 微基准：syscall 往返、上下文切换与 agent 指令吞吐（见 src/task/bench.rs、src/agent/bench.rs）
 ##

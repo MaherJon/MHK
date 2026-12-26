@@ -33,6 +33,9 @@ pub struct UserEntry {
     pub rip: VirtAddr,
     /// 用户栈顶（栈向下生长，取栈区末尾）。
     pub rsp: VirtAddr,
+    /// 是否按 Linux ABI 进入：为真时清零通用寄存器（`execve` 语义），
+    /// 并允许该线程使用 `syscall` 指令（LSTAR 入口）。
+    pub linux_abi: bool,
 }
 
 /// 线程入口：决定首次被调度时是留在 ring0 还是降权到 ring3。
@@ -64,6 +67,11 @@ pub struct Thread {
     pub address_space: Option<PhysFrame<Size4KiB>>,
     /// 内核栈顶（16 字节对齐），ring3 陷入时作为 TSS.RSP0。
     stack_top: u64,
+    /// 用户线程的 `FS` 基址（x86_64 的 TLS 指针，Linux `arch_prctl` 设置）。
+    ///
+    /// 保存在线程对象上而不是只写 MSR：线程被抢占后 MSR 会被下一个线程改写，
+    /// 调度器切回本线程时必须把它的基址写回去，否则用户态 TLS 全部错位。
+    pub fs_base: u64,
     /// 独立内核栈（持有所有权，线程退出后由调度器回收）。
     stack: Vec<u8>,
 }
@@ -78,13 +86,24 @@ extern "C" fn thread_trampoline() -> ! {
         Entry::Kernel(entry) => entry(),
         Entry::User(user) => {
             log::info!(
-                "[thread] dropping to ring3: rip={:#x}, rsp={:#x}",
+                "[thread] dropping to ring3: rip={:#x}, rsp={:#x}, {}",
                 user.rip.as_u64(),
-                user.rsp.as_u64()
+                user.rsp.as_u64(),
+                if user.linux_abi {
+                    "linux-abi"
+                } else {
+                    "mhk-abi"
+                }
             );
             // SAFETY: 进程加载器已把用户页映射进本线程的地址空间，
             // 且 prepare() 已按本线程内核栈写好 TSS.RSP0
-            unsafe { crate::arch::x86_64::usermode::enter_user_mode(user.rip, user.rsp) };
+            unsafe {
+                if user.linux_abi {
+                    crate::arch::x86_64::usermode::enter_user_mode_zeroed(user.rip, user.rsp)
+                } else {
+                    crate::arch::x86_64::usermode::enter_user_mode(user.rip, user.rsp)
+                }
+            };
         }
     }
     crate::task::scheduler::thread_exit();
@@ -158,6 +177,7 @@ impl Thread {
             }),
             address_space,
             stack_top: top_aligned,
+            fs_base: 0,
             stack,
         }
     }

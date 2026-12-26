@@ -29,11 +29,23 @@ pub static HELLO_IMAGE: &[u8] = include_bytes!(concat!(
     "/user/target/x86_64-user/release/mhk_hello"
 ));
 
+/// Linux ABI 验收镜像：主机 `gcc -static` 链接**真实 glibc** 的 hello。
+///
+/// 只有打开 `linux-compat` 特性时才嵌入（默认发布体积不受影响）；
+/// 由 `make glibc-hello` 生成到 `target/linux/glibc-hello`。
+#[cfg(feature = "linux-compat")]
+pub static GLIBC_HELLO_IMAGE: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/target/linux/glibc-hello"
+));
+
 /// ramdisk 清单：(名字, 镜像)。
-pub static IMAGES: [(&str, &[u8]); 3] = [
+pub static IMAGES: &[(&str, &[u8])] = &[
     ("console", CONSOLE_IMAGE),
     ("shell", SHELL_IMAGE),
     ("hello", HELLO_IMAGE),
+    #[cfg(feature = "linux-compat")]
+    ("glibc-hello", GLIBC_HELLO_IMAGE),
 ];
 
 /// 按名字查找镜像；返回 ramdisk 里的名字（`'static`，可作进程名）与字节。
@@ -45,6 +57,9 @@ pub fn lookup(name: &str) -> Option<(&'static str, &'static [u8])> {
 }
 
 /// ramdisk 内容清单：(名字, 字节数)。诊断用。
-pub fn entries() -> [(&'static str, usize); IMAGES.len()] {
-    IMAGES.map(|(name, image)| (name, image.len()))
+pub fn entries() -> alloc::vec::Vec<(&'static str, usize)> {
+    IMAGES
+        .iter()
+        .map(|(name, image)| (*name, image.len()))
+        .collect()
 }

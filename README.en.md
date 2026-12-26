@@ -2,7 +2,7 @@
 
 [中文](README.md) | [English](README.en.md) | [Русский](README.ru.md)
 
-> Current version: **0.2.1** · License: GPL-3.0-only · Platform: x86_64 (`no_std`, pure Rust)
+> Current version: **0.3.0** · License: GPL-3.0-only · Platform: x86_64 (`no_std`, pure Rust)
 
 An x86_64 microkernel for the MAHE brand. Design goal: the kernel keeps only the
 three things that cannot be avoided — **address spaces, threads, IPC** — while
@@ -183,6 +183,50 @@ After the demo the shell's `agents` command keeps showing live kernel agent stat
   `running` already points at the next thread while the CPU still sits on the current
   stack, and a preemption there would make two threads share one stack.
 
+## Linux ABI compatibility (GCC / glibc)
+
+The kernel runs **real glibc programs statically linked by the host gcc**
+(`gcc -static -no-pie`), not a compatibility stub of our own. A second trap
+path lives next to `int 0x80`:
+
+- **Entry**: `EFER.SCE`, `LSTAR` = `linux_syscall_entry`, `SFMASK` clears
+  `IF/TF/DF/AC/NT`. `syscall` does not switch stacks, so the entry saves the
+  user `rsp` and swaps to the thread's kernel stack top (written by the
+  scheduler before every switch). The return path builds an `iretq` frame
+  instead of using `sysretq`, whose GDT ordering requirement is not worth it.
+- **ABI**: Linux numbers and negative errno; arguments in
+  `rdi, rsi, rdx, r10, r8, r9`. Implemented: `read`/`write`/`writev`,
+  `mmap`/`munmap`/`mprotect`, `brk`, `arch_prctl` (`FS` base = thread TLS),
+  `clock_gettime`/`gettimeofday`/`nanosleep`, `uname`, `getpid`/`gettid`/
+  `getppid`, `rt_sig*` (recorded, not delivered), `futex` (single-threaded
+  pass-through), `getrandom`, `getrlimit`/`prlimit64`, `exit_group`.
+- **Initial process state**: after ELF loading the stack follows the Linux
+  layout (`argc`/`argv`/`envp` plus `auxv` with `AT_PAGESZ`, `AT_PHDR`,
+  `AT_PHENT`, `AT_PHNUM`, `AT_ENTRY`, `AT_RANDOM`, `AT_EXECFN`,
+  `AT_PLATFORM`, `AT_CLKTCK`), and all general registers are zeroed before
+  entering ring3 (`execve` semantics; glibc's `_start` relies on `rdx == 0`).
+- **Low-address loading**: small-code-model static binaries must be linked
+  below 4 GiB, so `glibc-hello` is linked at `0x2000_0000` (512 MiB) inside
+  the low user window; isolation comes from copy-on-write cloning of the
+  page-table subtrees shared with the kernel.
+- **SSE**: host glibc emits `movd`/`movaps`, so the kernel sets
+  `CR4.OSFXSR | OSXMMEXCPT` and clears `CR0.EM/TS` at boot.
+
+Acceptance (`make linux-compat`, headless QEMU):
+
+```text
+[INFO ] linux ABI ready (syscall entry 0x309680, low user base 0x10000000, SFMASK 0x47700)
+[INFO ] glibc hello running via linux ABI (pid 3, image 672192 bytes)
+[INFO ] [linux] first syscall: nr=12 rip=0x200214db, rsp=0x1fffffffee20
+hello from glibc (pid=3)
+[INFO ] [linux] thread 4 exited from ring3 with code 0
+```
+
+The script also asserts that the serial log contains no
+`[linux] unknown syscall`, `EXCEPTION:` or `PANIC` — the layer is not allowed
+to hide errors. Unimplemented parts (real signal delivery, `fork`/`execve`,
+a file system) return `-ENOSYS`/`-ENOENT` explicitly and log a warning.
+
 ## Quick start
 
 Prerequisites: `rustup`, `qemu-system-x86_64`, `git`.
@@ -210,6 +254,8 @@ Common commands (see [Makefile](Makefile)):
 | `make selftest` | Two busy-loop threads to verify in-interrupt preemption |
 | `make ipc-selftest` | Verify registry/blocking channels/timeouts/sleeping Mutex |
 | `make test` | Headless QEMU integration test (injects keys, asserts serial markers) |
+| `make glibc-hello` | Build the glibc acceptance program with the host gcc (`target/linux/glibc-hello`) |
+| `make linux-compat` | Linux ABI acceptance: the glibc program runs in ring3 and exits cleanly |
 | `make bench` | Micro benchmarks on a release image: syscall round trip, context switch, agent throughput |
 | `make version-check` | Verify version consistency across Cargo/README/CHANGELOG |
 | `make fmt` / `make lint` | Format check / Clippy (kernel + user programs) |
@@ -254,6 +300,11 @@ ring3, IPC and zero-copy payloads, agent self-test 14/14, agent demo and timer w
 `ps`/`agents` output, and the exit code of `spawn hello`; it also asserts that no
 `FAILED` / `[agent] fault` / `PANIC` marker appears.
 
+The Linux ABI acceptance (`make linux-compat`) boots a separate image built with
+the `linux-compat` feature: it asserts the glibc output, the `brk` registration and
+the clean exit code, and rejects any unknown syscall or CPU exception (see the
+section above).
+
 Micro benchmarks (`make bench`, release image, TSC cycles, order of magnitude only;
 values vary per machine):
 
@@ -276,6 +327,7 @@ src/
   agent/         agent.rs vm.rs sched.rs demo.rs bench.rs
   sync/          spinlock.rs waitqueue.rs mutex.rs
   syscall/       mod.rs (int 0x80 stub and dispatch)
+  linux/         mod.rs entry.rs stack.rs (Linux ABI: syscall entry, dispatch, initial stack)
   server/        console_server.rs
   utils/         console.rs framebuffer.rs logger.rs panic.rs
 user/                        User-space package (no_std, own workspace)
@@ -285,7 +337,8 @@ user/                        User-space package (no_std, own workspace)
   src/bin/hello.rs           Minimal example program
   user.ld                    Linker script (base = USER_PROGRAM_BASE)
   x86_64-user.json           User-space target spec
-tests/               Headless QEMU integration test and benchmark scripts
+  glibc/hello.c              Linux ABI acceptance program (host gcc, static glibc)
+tests/               Headless QEMU integration test (integration.sh) and Linux ABI check (linux-compat.sh)
 .github/workflows/   CI (build/format/Clippy/integration/bench/version/release)
 x86_64-blog_os.json  Kernel target spec (no_std, soft float, redzone off)
 .cargo/config.toml   build-std, JSON target, QEMU runner
@@ -307,9 +360,9 @@ x86_64-blog_os.json  Kernel target spec (no_std, soft float, redzone off)
 - [x] **P2 IPC/sync**: wait queues, sleeping Mutex, naming registry with rights, zero-copy shared frames
 - [x] **P3 User space**: ring3 segments and `int 0x80`, processes with private address spaces, ramdisk + ELF loading
 - [x] **P4 Observability/ecosystem**: framebuffer terminal, user-space shell/init, headless tests and benchmarks
-- [x] **P5 Capability push-down**: in-kernel agent runtime (scheduling/lifecycle/bytecode execution/state
-  maintenance), trilingual docs, CI release gates, 0.2.0 release
-- [ ] **P6 Planned**: agent capabilities and quotas, process crash isolation and restart, SMP support
+- [x] **P5 Capability push-down**: in-kernel agent runtime (scheduling/lifecycle/bytecode execution/state maintenance), trilingual docs, CI release gates, 0.2.0 release
+- [x] **P6 GNU compatibility**: Linux ABI layer — `syscall` entry, Linux numbers and errno, `auxv`/TLS/`brk`/anonymous `mmap`, copy-on-write low-address user mappings, SSE enablement; a **real glibc** program statically linked by the host gcc runs in ring3 and exits cleanly (0.3.0)
+- [ ] **P7 Planned**: agent capabilities and quotas, process crash isolation and restart, SMP support
 
 ### User-space shell and POSIX compatibility route
 
@@ -322,14 +375,15 @@ a tty/termios layer at the same time. The order below keeps every step demonstra
 |---|---|---|
 | **S1 shell 2.0** | Pipelines, input/output redirection, `;`/`&&` chaining, environment variables, history and line editing, `cd`/`ls`; still ring3 Rust, file operations go to a file service over IPC | Existing IPC + `spawn` |
 | **S2 VFS service + fd table** | File/directory abstraction, `/dev` nodes (tty, null), the kernel keeps only `fd → endpoint` forwarding while file capabilities stay in a user-space service | S1 |
-| **S3 POSIX subset** | musl port (`open`/`stat`/`mmap`/`ioctl`/`fork`/`execve`/`wait4`/`signal`, …), tty/termios, zombie reaping; get `ash`/`busybox` running first | S2 + signal delivery |
+| **S3 POSIX subset** | On top of the already working Linux ABI, add `open`/`stat`/`ioctl`/`fork`/`execve`/`wait4`/`signal`, tty/termios and zombie reaping; get `ash`/`busybox` running first | S2 + signal delivery |
 | **S4 real bash** | On top of S3, fill in readline details and job control (process groups, `SIGTSTP`/`SIGCONT`, `tcsetpgrp`) | S3 |
 
-Rationale: S1/S2 make service-based files and the shell experience solid, S3 uses `ash`
-to validate the ABI while keeping the libc surface small, and bash comes last — otherwise
-you would debug a file system, signals and readline three unknowns at once. S1–S4 only
-extend user space and the IPC boundary, so the microkernel boundary (kernel does address
-spaces/threads/IPC/agents only) stays intact.
+Rationale: S1/S2 make service-based files and the shell experience solid, S3 first gets
+statically linked libc programs running on the existing ABI (0.3.0 already covers
+`syscall`/`auxv`/TLS/`brk`/`mmap`), then uses `ash` to validate the ABI while keeping the
+libc surface small, and bash comes last — otherwise you would debug a file system, signals
+and readline three unknowns at once. S1–S4 only extend user space and the IPC boundary, so
+the microkernel boundary (kernel does address spaces/threads/IPC/agents only) stays intact.
 
 ## License
 

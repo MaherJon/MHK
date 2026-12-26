@@ -24,6 +24,11 @@ pub const USER_PROGRAM_BASE: u64 = paging::USER_SPACE_BASE;
 pub const USER_STACK_TOP: u64 = paging::USER_SPACE_END - Size4KiB::SIZE;
 /// 默认用户栈大小：4 页（16 KiB）。
 pub const DEFAULT_STACK_PAGES: u64 = 4;
+/// Linux ABI 程序（静态 glibc）的用户栈大小：32 页（128 KiB）。
+///
+/// glibc 的启动流程要在栈上放 auxv/argv，运行期 printf 也会吃一段栈，
+/// 16 KiB 偏紧；桌面内核通常给 8 MiB，这里按微内核的尺度取 128 KiB。
+pub const LINUX_STACK_PAGES: u64 = 32;
 
 /// 进程标识。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -139,16 +144,49 @@ pub fn spawn_by_name(name: &str) -> Option<(&'static Process, ThreadId)> {
 
 /// 从 ELF 镜像创建进程、映射用户栈并派发用户线程。
 ///
-/// 这是「启动一个用户程序」的唯一入口：把栈的布局约定（顶端、
-/// 页数、不可执行）收在这里，调用方只需给出名字与镜像字节。
-/// 返回进程对象与其用户线程 id（后者供中断唤醒等场景使用）。
+/// 这是「启动一个本内核自有用户程序」的入口（ABI 为 `int 0x80`）：
+/// 把栈的布局约定（顶端、页数、不可执行）收在这里，调用方只需给出
+/// 名字与镜像字节。返回进程对象与其用户线程 id。
 pub fn spawn(name: &'static str, elf_image: &[u8]) -> (&'static Process, ThreadId) {
+    spawn_with(name, elf_image, false)
+}
+
+/// 启动一个 **Linux ABI** 程序（`syscall`/`sysret` 约定，静态 glibc 可运行）。
+///
+/// 与 [`spawn`] 的差别只有两处，但都是跑真实 C 运行库的前提：
+/// - 初始栈按 Linux 约定构造（argc/argv/envp/auxv，含 `AT_PHDR`/`AT_RANDOM`）；
+/// - 进入 ring3 前清零通用寄存器（`execve` 语义，glibc 的 `_start` 依赖
+///   `rdx` 为 0 表示「没有动态链接器」）。
+pub fn spawn_linux(name: &'static str, elf_image: &[u8]) -> (&'static Process, ThreadId) {
+    spawn_with(name, elf_image, true)
+}
+
+/// 按 ramdisk 名字启动 Linux ABI 程序；名字不存在返回 `None`。
+pub fn spawn_linux_by_name(name: &str) -> Option<(&'static Process, ThreadId)> {
+    let (name, image) = ramdisk::lookup(name)?;
+    Some(spawn_linux(name, image))
+}
+
+fn spawn_with(
+    name: &'static str,
+    elf_image: &[u8],
+    linux_abi: bool,
+) -> (&'static Process, ThreadId) {
     let process = create(name);
     let image = elf::load(process, elf_image).expect("process: failed to load ELF image");
 
-    // 用户栈：栈顶之下连续 DEFAULT_STACK_PAGES 页，全部不可执行
-    for i in 0..DEFAULT_STACK_PAGES {
+    // 用户栈：栈顶之下连续若干页，全部不可执行
+    let stack_pages = if linux_abi {
+        LINUX_STACK_PAGES
+    } else {
+        DEFAULT_STACK_PAGES
+    };
+    let mut stack_frames = Vec::with_capacity(stack_pages as usize);
+    for i in 0..stack_pages {
         let frame = alloc_frame().expect("process: out of frames for user stack");
+        // 栈页必须清零：Linux 初始栈的空白区（对齐填充、字符串尾）会被
+        // glibc 当成数据读，未清零的帧会把内核残留内存泄露给用户态
+        paging::zero_frame(frame);
         let top = USER_STACK_TOP - i * Size4KiB::SIZE;
         process
             .address_space()
@@ -158,14 +196,24 @@ pub fn spawn(name: &'static str, elf_image: &[u8]) -> (&'static Process, ThreadI
                 PageTableFlags::NO_EXECUTE,
             )
             .expect("process: map user stack page");
+        stack_frames.push(frame);
     }
+
+    let rsp = if linux_abi {
+        // 记录 brk 起点（镜像末尾按页对齐），再按 Linux 约定铺初始栈
+        crate::linux::init_process(process.id.0, image.end);
+        crate::linux::stack::build(&stack_frames, name, &image)
+    } else {
+        // 减 8：让函数入口的栈对齐看起来像「刚被 call 压过返回地址」
+        USER_STACK_TOP - 8
+    };
 
     let tid = scheduler::spawn_user(
         name,
         UserEntry {
             rip: image.entry,
-            // 减 8：让函数入口的栈对齐看起来像「刚被 call 压过返回地址」
-            rsp: VirtAddr::new(USER_STACK_TOP - 8),
+            rsp: VirtAddr::new(rsp),
+            linux_abi,
         },
         process.l4_frame(),
     );

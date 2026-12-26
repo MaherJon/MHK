@@ -1,6 +1,6 @@
 [package]
 name = "MHK_kernel"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license = "GPL-3.0-only"
 
@@ -12,6 +12,8 @@ preempt-selftest = []
 ipc-selftest = []
 # 微基准：syscall 往返与上下文切换开销（见 src/task/bench.rs）
 bench = []
+# Linux ABI 验收：嵌入主机 gcc 静态链接的 glibc 程序（见 src/linux/）
+linux-compat = []
 
 [dependencies]
 bootloader = { version = "0.9.35", features = ["map_physical_memory"] }

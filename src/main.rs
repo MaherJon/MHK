@@ -8,7 +8,7 @@
 #![no_main]
 #![allow(non_snake_case)] // crate 名 MHK_kernel 由项目固定
 
-use MHK_kernel::{agent, arch, ipc, memory, process, server, task, utils};
+use MHK_kernel::{agent, arch, ipc, linux, memory, process, server, task, utils};
 use bootloader::bootinfo::BootInfo;
 
 /// 内核入口。bootloader 0.9 以 `&'static BootInfo` 为参数跳转到该符号，
@@ -28,6 +28,10 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // 2. 架构层：GDT/TSS、IDT、PIC、开中断
     arch::x86_64::init();
     log::info!("arch initialized");
+
+    // 2.1 Linux ABI 兼容层：打开 syscall 扩展并登记 LSTAR 入口
+    //     （`int 0x80` 的 MHK ABI 不受影响，两条入口并存）
+    linux::init();
 
     // 3. 内存：物理帧分配器 -> 页表 -> 内核堆
     memory::init(boot_info);
@@ -71,6 +75,19 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         shell_process.id.0,
         process::ramdisk::SHELL_IMAGE.len()
     );
+
+    // 6.2.1 Linux ABI 验收程序（可选特性）：主机 gcc 静态链接的 glibc 程序，
+    //       走 `syscall` 指令 + Linux 系统调用编号，输出后以 0 退出
+    #[cfg(feature = "linux-compat")]
+    {
+        let (glibc_process, _) = process::spawn_linux_by_name("glibc-hello")
+            .expect("ramdisk: missing `glibc-hello` (did `make glibc-hello` succeed?)");
+        log::info!(
+            "glibc hello running via linux ABI (pid {}, image {} bytes)",
+            glibc_process.id.0,
+            process::ramdisk::GLIBC_HELLO_IMAGE.len()
+        );
+    }
 
     // 6.3 IPC 演示：内核按名字连接 console 通道并发送一条消息
     let console = ipc::registry::connect("console", ipc::registry::Rights::SEND)

@@ -244,13 +244,32 @@ fn prepare(next: Option<&Thread>) -> *const Context {
             // 先换地址空间再换栈：新地址空间同样映射了内核堆（内核栈所在）
             paging::activate_address_space(t.address_space);
             crate::arch::x86_64::gdt::set_privilege_stack(t.stack_top());
+            // `syscall` 指令不切栈：入口桩从这里读本线程的内核栈顶
+            crate::linux::set_kernel_stack(t.stack_top().as_u64());
+            // FS 是 CPU 级寄存器：切回线程时把它的 TLS 基址写回去
+            crate::linux::write_fs_base(t.fs_base);
             &*t.context as *const Context
         }
         None => {
             paging::activate_address_space(None);
+            crate::linux::write_fs_base(0);
             &raw const BOOTSTRAP_CONTEXT
         }
     }
+}
+
+/// 更新当前线程的 FS 基址（Linux `arch_prctl(ARCH_SET_FS)` 的落地实现）。
+///
+/// 同时记账到线程对象：线程被抢占后 MSR 会被别的线程改写，恢复现场时
+/// [`prepare`] 必须能把它写回来。
+pub fn set_current_fs_base(base: u64) {
+    {
+        let mut s = SCHEDULER.lock_irqsave();
+        if let Some(t) = s.running.as_mut() {
+            t.fs_base = base;
+        }
+    }
+    crate::linux::write_fs_base(base);
 }
 
 /// 调度核心：选下一个就绪线程并执行上下文切换。

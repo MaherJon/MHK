@@ -4,16 +4,19 @@
 //! `physical_memory_offset` 起的虚拟地址，因此可以用 CR3 + 偏移定位页表。
 //! [`AddressSpace`] 为将来 ring3 用户进程提供独立地址空间的地基
 //! （新 L4 表 + 内核半区共享）。
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Once;
+use x86_64::instructions::tlb;
 use x86_64::registers::control::{Cr3, Cr3Flags};
 use x86_64::structures::paging::mapper::MapToError;
+use x86_64::structures::paging::page_table::PageTableEntry;
 use x86_64::structures::paging::{
-    Mapper, OffsetPageTable, Page, PageTable, PageTableFlags, PhysFrame, Size4KiB,
+    Mapper, OffsetPageTable, Page, PageSize, PageTable, PageTableFlags, PhysFrame, Size4KiB,
 };
 use x86_64::{PhysAddr, VirtAddr};
 
-use crate::memory::frame_allocator::GlobalFrameAlloc;
+use crate::memory::frame_allocator::{GlobalFrameAlloc, alloc_frame};
 use crate::sync::spinlock::SpinLock;
 
 static MAPPER: SpinLock<Option<OffsetPageTable>> = SpinLock::new(None);
@@ -31,6 +34,28 @@ static BOOT_L4: Once<PhysFrame<Size4KiB>> = Once::new();
 pub const USER_SPACE_BASE: u64 = 0x_1000_0000_0000;
 /// 用户进程虚拟地址区间的上界（不含，32 TiB）。
 pub const USER_SPACE_END: u64 = 0x_2000_0000_0000;
+
+/// 用户可访问的最低虚拟地址（256 MiB）。
+///
+/// [`USER_SPACE_BASE`]（16 TiB）仍是本内核自有用户程序的装载基址，但
+/// **32 位小代码模型**的静态程序（例如主机 gcc 静态链接的 glibc）必须
+/// 装载在 4 GiB 以下：`R_X86_64_32` 绝对重定位要求符号地址落在 32 位内。
+/// 因此低地址区间也对用户开放，只保留内核镜像 / 引导栈 / VGA / 物理映射
+/// 所在的头部不被 ELF 段触达。
+///
+/// 低半区的页表树是从内核启动地址空间**共享**过来的（见
+/// [`AddressSpace::new`]），直接往里写映射会污染内核自己的页表，所以
+/// [`AddressSpace::map_user_page`] 在触达共享表时先做写时克隆。
+pub const USER_SPACE_LOW_BASE: u64 = 0x1000_0000;
+
+/// 把一个 4 KiB 物理帧清零（新分配的页表帧与匿名用户页都依赖这一点）。
+pub fn zero_frame(frame: PhysFrame<Size4KiB>) {
+    let Some(dst) = phys_to_virt(frame.start_address()) else {
+        return;
+    };
+    // SAFETY: 帧由分配器独占分配，整页可写
+    unsafe { core::ptr::write_bytes(dst.as_mut_ptr::<u8>(), 0, Size4KiB::SIZE as usize) };
+}
 
 /// 初始化对活动页表的访问。
 pub fn init(physical_memory_offset: u64) {
@@ -123,9 +148,26 @@ pub fn map_in_l4(
     Ok(())
 }
 
+/// 用户页映射失败原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapError {
+    /// 物理帧耗尽。
+    OutOfMemory,
+    /// 该虚拟页已经映射。
+    AlreadyMapped,
+    /// 地址未页对齐 / 落在共享的大页区间内。
+    BadAddress,
+}
+
 /// 独立地址空间：新 L4 页表，共享内核映射、独占用户映射。
 pub struct AddressSpace {
     l4_frame: PhysFrame<Size4KiB>,
+    /// 本地址空间私有的中间页表帧（新建或从共享树克隆而来）。
+    ///
+    /// 低半区的 L3/L2/L1 表是从内核启动地址空间共享过来的；一旦要在某个
+    /// 1 GiB / 2 MiB 区间内写入用户映射，就必须先把该层表**克隆**成私有，
+    /// 否则会改到内核自己的页表。本列表是「这个子表已经私有」的判据。
+    private: SpinLock<Vec<PhysFrame<Size4KiB>>>,
 }
 
 impl AddressSpace {
@@ -138,8 +180,9 @@ impl AddressSpace {
     ///   加载在数 MiB 处、把物理内存全量映射放在 TiB 级地址，两者都在
     ///   低半区。不复制它们，切 CR3 后内核会立刻失去自己的代码与 physmap。
     ///
-    /// 用户映射一律落在 [`USER_SPACE_BASE`]（16 TiB，L4 索引 32）之后，
-    /// 且带 USER 位，因此永远不会被复制进新地址空间——这就是隔离的由来。
+    /// 用户映射要么落在 [`USER_SPACE_BASE`]（16 TiB）之后的独立子树，
+    /// 要么落在低半区但通过写时克隆变成私有子树——两条路径都不会让一个
+    /// 进程看见另一个进程的页。
     pub fn new() -> Option<Self> {
         let l4_frame = crate::memory::frame_allocator::alloc_frame()?;
         let table: &'static mut PageTable = {
@@ -171,7 +214,10 @@ impl AddressSpace {
             table[i] = active[i].clone();
         }
 
-        Some(AddressSpace { l4_frame })
+        Some(AddressSpace {
+            l4_frame,
+            private: SpinLock::new(Vec::new()),
+        })
     }
 
     /// 该地址空间的 L4 物理帧（诊断/调度器切 CR3 用）。
@@ -179,22 +225,180 @@ impl AddressSpace {
         self.l4_frame
     }
 
+    /// 全量映射区里访问一帧页表。
+    fn table_of(&self, frame: PhysFrame<Size4KiB>) -> Result<&'static mut PageTable, MapError> {
+        let virt = phys_to_virt(frame.start_address()).ok_or(MapError::BadAddress)?;
+        // SAFETY: frame 是页表帧，位于 physmap 内且按 4 KiB 对齐
+        Ok(unsafe { &mut *(virt.as_mut_ptr::<PageTable>()) })
+    }
+
+    /// 取子层页表；共享表先克隆成私有再返回。
+    ///
+    /// 这是「低地址用户映射」的关键一步：进程的 L4 里指向内核 L3/L2/L1 的
+    /// 表项与启动地址空间共用同一批物理帧，直接改会让内核自己也看到用户页
+    /// （甚至把用户页当成内核页）。克隆只复制该层 512 个表项，深层仍共享，
+    /// 因此代价是每触达一个新区间多 1~2 帧。
+    fn ensure_table(&self, entry: &mut PageTableEntry) -> Result<PhysFrame<Size4KiB>, MapError> {
+        let table_flags =
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+        if entry.is_unused() {
+            let frame = alloc_frame().ok_or(MapError::OutOfMemory)?;
+            zero_frame(frame);
+            self.private.lock_irqsave().push(frame);
+            entry.set_frame(frame, table_flags);
+            return Ok(frame);
+        }
+        if entry.flags().contains(PageTableFlags::HUGE_PAGE) {
+            // 大页无法在中间插入更细的映射：本内核的用户区不会与 2 MiB 大页重叠
+            return Err(MapError::BadAddress);
+        }
+        let child = PhysFrame::containing_address(entry.addr());
+        if self.private.lock_irqsave().contains(&child) {
+            return Ok(child);
+        }
+        // 共享表：克隆一份私有副本，再把父表项指向副本
+        let clone = self.clone_table(child)?;
+        entry.set_frame(clone, table_flags);
+        Ok(clone)
+    }
+
+    /// 复制一整张页表帧，并把副本登记为本地址空间私有。
+    fn clone_table(&self, src: PhysFrame<Size4KiB>) -> Result<PhysFrame<Size4KiB>, MapError> {
+        let dst = alloc_frame().ok_or(MapError::OutOfMemory)?;
+        let src_virt = phys_to_virt(src.start_address()).ok_or(MapError::BadAddress)?;
+        let dst_virt = phys_to_virt(dst.start_address()).ok_or(MapError::BadAddress)?;
+        // SAFETY: 两个帧都在 physmap 内且互不重叠（dst 刚分配）
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                src_virt.as_ptr::<u8>(),
+                dst_virt.as_mut_ptr::<u8>(),
+                Size4KiB::SIZE as usize,
+            );
+        }
+        self.private.lock_irqsave().push(dst);
+        Ok(dst)
+    }
+
+    /// 是否需要刷新 TLB（只有改到活动地址空间才需要）。
+    fn is_active(&self) -> bool {
+        Cr3::read().0 == self.l4_frame
+    }
+
     /// 把一页用户内存映射到 `virt`（页对齐）。
     ///
     /// `extra` 用于追加 `NO_EXECUTE` 之类的标志；`PRESENT`/`WRITABLE`/
     /// `USER_ACCESSIBLE` 由本函数统一加上，避免调用方漏掉 USER 位导致
-    /// 用户态一访问就缺页。
+    /// 用户态一访问就缺页。低半区地址会自动触发共享页表的写时克隆。
     pub fn map_user_page(
         &self,
         virt: VirtAddr,
         frame: PhysFrame<Size4KiB>,
         extra: PageTableFlags,
-    ) -> Result<(), MapToError<Size4KiB>> {
+    ) -> Result<(), MapError> {
+        if !virt.is_aligned(Size4KiB::SIZE) {
+            return Err(MapError::BadAddress);
+        }
         let flags = PageTableFlags::PRESENT
             | PageTableFlags::WRITABLE
             | PageTableFlags::USER_ACCESSIBLE
             | extra;
-        let page = Page::<Size4KiB>::containing_address(virt);
-        map_in_l4(self.l4_frame, page, frame, flags)
+
+        let l4 = self.table_of(self.l4_frame)?;
+        let l3_frame = self.ensure_table(&mut l4[virt.p4_index()])?;
+        let l3 = self.table_of(l3_frame)?;
+        let l2_frame = self.ensure_table(&mut l3[virt.p3_index()])?;
+        let l2 = self.table_of(l2_frame)?;
+        let l1_frame = self.ensure_table(&mut l2[virt.p2_index()])?;
+        let l1 = self.table_of(l1_frame)?;
+
+        let entry = &mut l1[virt.p1_index()];
+        if !entry.is_unused() {
+            return Err(MapError::AlreadyMapped);
+        }
+        entry.set_frame(frame, flags);
+        if self.is_active() {
+            tlb::flush(virt);
+        }
+        Ok(())
+    }
+
+    /// 撤销一页用户映射，返回被解除的物理帧（未映射或非私有返回 `None`）。
+    pub fn unmap_user_page(&self, virt: VirtAddr) -> Option<PhysFrame<Size4KiB>> {
+        if !virt.is_aligned(Size4KiB::SIZE) {
+            return None;
+        }
+        let l4 = self.table_of(self.l4_frame).ok()?;
+        let l3 = self.private_child(&l4[virt.p4_index()])?;
+        let l3 = self.table_of(l3).ok()?;
+        let l2 = self.private_child(&l3[virt.p3_index()])?;
+        let l2 = self.table_of(l2).ok()?;
+        let l1 = self.private_child(&l2[virt.p2_index()])?;
+        let l1 = self.table_of(l1).ok()?;
+        let entry = &mut l1[virt.p1_index()];
+        if !entry.flags().contains(PageTableFlags::PRESENT) {
+            return None;
+        }
+        let frame = PhysFrame::containing_address(entry.addr());
+        entry.set_unused();
+        if self.is_active() {
+            tlb::flush(virt);
+        }
+        Some(frame)
+    }
+
+    /// 只接受**私有**子表：共享表里的映射属于内核，用户态无权改动。
+    fn private_child(&self, entry: &PageTableEntry) -> Option<PhysFrame<Size4KiB>> {
+        if entry.is_unused() || entry.flags().contains(PageTableFlags::HUGE_PAGE) {
+            return None;
+        }
+        let frame = PhysFrame::containing_address(entry.addr());
+        self.private
+            .lock_irqsave()
+            .contains(&frame)
+            .then_some(frame)
+    }
+
+    /// 修改一页用户映射的权限（不存在或非私有返回 `false`）。
+    pub fn protect_user_page(&self, virt: VirtAddr, writable: bool, executable: bool) -> bool {
+        if !virt.is_aligned(Size4KiB::SIZE) {
+            return false;
+        }
+        let Ok(l4) = self.table_of(self.l4_frame) else {
+            return false;
+        };
+        let Some(l3) = self.private_child(&l4[virt.p4_index()]) else {
+            return false;
+        };
+        let Ok(l3) = self.table_of(l3) else {
+            return false;
+        };
+        let Some(l2) = self.private_child(&l3[virt.p3_index()]) else {
+            return false;
+        };
+        let Ok(l2) = self.table_of(l2) else {
+            return false;
+        };
+        let Some(l1) = self.private_child(&l2[virt.p2_index()]) else {
+            return false;
+        };
+        let Ok(l1) = self.table_of(l1) else {
+            return false;
+        };
+        let entry = &mut l1[virt.p1_index()];
+        if !entry.flags().contains(PageTableFlags::PRESENT) {
+            return false;
+        }
+        let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+        if writable {
+            flags |= PageTableFlags::WRITABLE;
+        }
+        if !executable {
+            flags |= PageTableFlags::NO_EXECUTE;
+        }
+        entry.set_flags(flags);
+        if self.is_active() {
+            tlb::flush(virt);
+        }
+        true
     }
 }
