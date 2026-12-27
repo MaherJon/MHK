@@ -9,6 +9,7 @@ pub mod mmu;
 pub mod psci;
 pub mod serial;
 pub mod timer;
+pub mod uart_dm;
 pub mod wdt;
 
 use core::arch::asm;

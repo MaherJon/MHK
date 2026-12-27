@@ -162,8 +162,10 @@ make aarch64-bootimg BOOT_TEMPLATE=/mnt/c/Users/mh130/stock-boot.img \
 
 ### D. 待办：拿到第一条可观测通道（**这是当前唯一的关键阻塞**）
 两条路，用户 2026-12-27 决定先暂停真机实验：
-1. **UART（推荐）**：USB-TTL 接 UGL 的 debug 串口（`0x078af000`，115200 8N1），
-   实现 UART DM 的 TX 即可看到内核每一行日志。成本极低、收益最大
+1. **UART（推荐，驱动已就绪）**：USB-TTL 接 debug 串口（`0x078af000`，115200 8N1），
+   `feature = "uart-dm"` 已实现 TX（`src/arch/uart_dm.rs`，刻意不做初始化，沿用 LK 的配置）。
+   真机构建默认带该特性，探针镜像会打印 `probe: kmain reached`。
+   注意手机 UART 是 **1.8V** 电平：用 5V USB-TTL 时要加电平转换，或让桥片跑 3.3V
 2. **盲写 MDSS/DSI**：不经外部硬件，直接初始化 msm8937 的 MDSS + DSI PHY +
    ILI9881C 面板（DTB 里有 `qcom,mdss-dsi-*` 全套参数），但全程无反馈，
    每次失败都要长按恢复

@@ -13,6 +13,8 @@ default = []
 # 最小探针：只验证引导器是否把控制权交给了内核，3 秒后 PSCI 复位
 # （见 src/main.rs，用于区分「内核没跑起来」与「跑了但屏幕没亮」）
 probe = []
+# 真机串口后端：Qualcomm UART DM（0x078af000），沿用 LK 已初始化的 115200 8N1
+uart-dm = []
 
 [dependencies]
 log = { version = "0.4", default-features = false }

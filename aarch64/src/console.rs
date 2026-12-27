@@ -9,7 +9,15 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
-use crate::arch::{blackbox, fb, serial};
+use crate::arch::{blackbox, fb};
+
+/// 串口后端由构建特性选择：真机用 Qualcomm UART DM（feature = "uart-dm"），
+/// QEMU 用 PL011。两者都只做输出，不等待、不轮询状态位。
+#[cfg(feature = "uart-dm")]
+use crate::arch::uart_dm as uart;
+
+#[cfg(not(feature = "uart-dm"))]
+use crate::arch::serial as uart;
 
 static SERIAL_ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -29,7 +37,7 @@ impl Log for KernelLogger {
             Level::Trace => "TRACE",
         };
         if SERIAL_ENABLED.load(Ordering::Relaxed) {
-            serial::write_fmt(format_args!("[{level}] {}\n", record.args()));
+            uart::write_fmt(format_args!("[{level}] {}\n", record.args()));
         }
         fb::console_write_fmt(format_args!("[{level}] {}\n", record.args()));
         // 黑匣子：手机上屏幕与串口都不可用，这段是复位后唯一能取到的证据
@@ -41,9 +49,16 @@ impl Log for KernelLogger {
 
 static LOGGER: KernelLogger = KernelLogger;
 
-/// 初始化日志：`serial_port` 为 false 时完全不碰串口硬件（真机就是这样）。
+/// 初始化日志：`serial_port` 为 false 时完全不碰串口硬件。
 pub fn init(serial_port: bool) {
     SERIAL_ENABLED.store(serial_port, Ordering::Relaxed);
     let _ = log::set_logger(&LOGGER);
     log::set_max_level(LevelFilter::Info);
+}
+
+/// 绕过 logger 直接写串口（panic 路径用：logger 可能还没装好或被占用）。
+pub fn write_serial_fmt(args: core::fmt::Arguments) {
+    if SERIAL_ENABLED.load(Ordering::Relaxed) {
+        uart::write_fmt(args);
+    }
 }

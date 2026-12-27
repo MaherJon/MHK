@@ -1,7 +1,8 @@
 //! PL011 UART 输出（QEMU `virt` 的串口在 0x0900_0000）。
 //!
-//! 真机（MSM8937）用的是高通 UART DM，寄存器布局不同，等拿到设备树的
-//! `serial@*` 节点与 compatible 之后再单独实现，届时本模块只保留板级选择逻辑。
+//! 与 `uart_dm`（真机 MSM8937 的高通 UART DM）是二选一的两个后端，由 feature
+//! `uart-dm` 切换；未选中的那个总会有未被引用的函数，故整个模块允许 dead_code。
+#![allow(dead_code)]
 use core::arch::asm;
 use core::fmt::{self, Write};
 use core::ptr::{read_volatile, write_volatile};

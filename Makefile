@@ -25,6 +25,10 @@ AARCH64_RUSTFLAGS := -C link-arg=-T$(AARCH64_LD)
 AARCH64_FEATURES ?=
 # 打包产物名（probe 镜像用 mhk-probe-boot.img，避免覆盖正式镜像）
 BOOT_OUT ?= mhk-boot.img
+# 真机 boot image 头版本：这台 LK 的 fastboot boot 只认 v2（dtb_size/dtb_addr）
+BOOT_HEADER_VERSION ?= 2
+# 1 = dtb 段打包成 QCDT 表；默认按 AOSP 约定放裸 FDT
+BOOT_QCDT ?= 0
 # 真机打包用的原厂 boot.img（继承 page_size/地址/cmdline）与设备树
 BOOT_TEMPLATE ?=
 BOOT_DTB ?=
@@ -124,7 +128,7 @@ aarch64:
 	# 链接脚本变化 cargo 感知不到，强制重编这个小 crate
 	@touch $(AARCH64_DIR)/src/main.rs
 	cd $(AARCH64_DIR) && RUSTFLAGS='$(AARCH64_RUSTFLAGS)' cargo build --release \
-		$(if $(AARCH64_FEATURES),--features $(AARCH64_FEATURES))
+		$(if $(AARCH64_FEATURES),--features "$(AARCH64_FEATURES)")
 	$(LLVM_OBJCOPY) -O binary $(AARCH64_ELF) $(AARCH64_IMG)
 	@cur=$$(stat -c%s $(AARCH64_IMG)); \
 	if [ $$cur -lt $(AARCH64_IMG_PAD) ]; then \
@@ -145,18 +149,23 @@ aarch64-test: aarch64
 ##   make aarch64-bootimg BOOT_TEMPLATE=stock-boot.img BOOT_DTB=fdt.dtb
 ## 模板提供 page_size、kernel/ramdisk/tags 地址与 cmdline；设备树单独给（这台
 ## 机器的 boot 分区里没有 DTB，DTB 来自 bootloader 自己的分区）。
-## 内部强制用 link-phone.ld 链接（基址 = kernel_addr），避免误用 QEMU 基址。
+## 内部强制用 link-phone.ld 链接（基址 = kernel_addr），并默认打开真机串口后端。
 aarch64-bootimg:
 	@test -n "$(BOOT_TEMPLATE)" || { \
 		echo "用法：make aarch64-bootimg BOOT_TEMPLATE=/path/to/stock-boot.img BOOT_DTB=/path/to/fdt.dtb"; exit 1; }
 	@test -n "$(BOOT_DTB)" || { \
 		echo "缺少 BOOT_DTB：从手机 /sys/firmware/fdt 取一份（adb exec-out cat /sys/firmware/fdt > fdt.dtb）"; exit 1; }
-	$(MAKE) aarch64 AARCH64_LD=link-phone.ld
+	# 这台 LK 的 `fastboot boot` 按 header v2 的 dtb_size/dtb_addr 判断有没有设备树，
+	# v0 头会直接报 "dtb not found"；dtb 段按 AOSP 约定放裸 FDT（BOOT_QCDT=1 改回 QCDT 表）。
+	$(MAKE) aarch64 AARCH64_LD=link-phone.ld \
+		AARCH64_FEATURES="$(if $(strip $(AARCH64_FEATURES)),$(AARCH64_FEATURES),uart-dm)"
 	$(MAKE) mkbootimg
 	$(MKBootimgBin) \
 		--kernel $(abspath $(AARCH64_IMG)) \
 		--template $(abspath $(BOOT_TEMPLATE)) \
 		--dtb $(abspath $(BOOT_DTB)) \
+		--header-version $(BOOT_HEADER_VERSION) \
+		$(if $(filter 1,$(BOOT_QCDT)),,--no-qcdt) \
 		--no-ramdisk \
 		--output $(abspath $(AARCH64_DIR)/target/$(BOOT_OUT))
 	@ls -l $(AARCH64_DIR)/target/$(BOOT_OUT)
@@ -165,7 +174,7 @@ aarch64-bootimg:
 ## 用于区分「LK 没把控制权交给内核」与「内核跑了但屏幕没亮」：
 ## 看到设备自动重启回 Android，就说明内核确实执行了。
 aarch64-probe-bootimg:
-	$(MAKE) aarch64-bootimg AARCH64_FEATURES=probe BOOT_OUT=mhk-probe-boot.img
+	$(MAKE) aarch64-bootimg AARCH64_FEATURES="probe uart-dm" BOOT_OUT=mhk-probe-boot.img
 
 ## 主机工具 mkbootimg（Rust 实现，不依赖 python）
 mkbootimg:

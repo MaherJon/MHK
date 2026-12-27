@@ -53,7 +53,9 @@ pub extern "C" fn kmain() -> ! {
     // 即为阳性；日志留在黑匣子里供 /dev/mem 取证。
     #[cfg(feature = "probe")]
     {
-        arch::blackbox::write_str("probe: reached kmain, resetting\n");
+        // 探针也要有输出：串口后端由特性决定（真机 = UART DM），屏幕此时不可用
+        console::init(cfg!(feature = "uart-dm"));
+        log::info!("probe: kmain reached, resetting in 3 s");
         arch::psci::reset_after_ms(3000);
     }
 
@@ -78,11 +80,11 @@ fn regular_main() -> ! {
         .as_ref()
         .and_then(|info| info.splash.map(|(_, base, size)| (base, size)));
 
-    // 3. 输出通道：串口（如果有）+ 屏幕终端
+    // 3. 输出通道：串口（QEMU 用 PL011；真机用 feature "uart-dm" 走 UART DM）+ 屏幕终端
     if has_pl011 {
         serial::init_pl011();
     }
-    console::init(has_pl011);
+    console::init(has_pl011 || cfg!(feature = "uart-dm"));
     match splash {
         Some((base, size)) => fb::bringup(base, size),
         None => log::warn!("fb: no splash region; 屏幕需要自己初始化 MDSS"),
@@ -205,7 +207,8 @@ fn fail(reason: &str) -> ! {
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     // panic 可能发生在 logger 之外，两个 sink 都直接写，不依赖 log
-    serial::write_fmt(format_args!("[PANIC] {info}\n"));
+    // SAFETY: 串口后端只做输出
+    console::write_serial_fmt(format_args!("[PANIC] {info}\n"));
     fb::console_write_fmt(format_args!("[PANIC] {info}\n"));
     // 真机上宁可重启回 Android，也不要停在黑屏
     arch::psci::reset_after_ms(3000)

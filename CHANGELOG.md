@@ -52,6 +52,9 @@
   `header_size = 1648/1660`、`dtb_size @1648`、`dtb_addr @1652`。真机报
   `dtb not found` 的根因就在这里（v0 头没有这两个字段），已修正并补充
   `--no-qcdt`（v2 的 dtb 段按 AOSP 约定放裸 FDT）。
+- **真机串口后端**：`feature = "uart-dm"` 实现 Qualcomm UART DM（`0x078af000`）的 TX，
+  刻意不做初始化（沿用 LK 已配置的 115200 8N1，写错 CR/MR 会把 TX 关掉且无从排查）；
+  后端由特性在 PL011 与 UART DM 之间切换，真机构建默认打开。
 - **PSCI 自保与探针镜像**：内核自检通过后 30 s 自动 `SYSTEM_RESET` 回 Android，
   所有失败路径 3 s 后复位——设备不会再停在黑屏状态像变砖。conduit 按设备树
   `/psci/method` 选择（QEMU `hvc` / 真机 `smc`，选错会触发未定义异常）。
