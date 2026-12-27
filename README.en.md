@@ -3,6 +3,7 @@
 [中文](README.md) | [English](README.en.md) | [Русский](README.ru.md)
 
 > Current version: **0.4.0** · License: GPL-3.0-only · Platform: x86_64 (`no_std`, pure Rust)
+> · AArch64 device bring-up (Redmi Note 5A / MSM8937, in progress)
 
 An x86_64 microkernel for the MAHE brand. Design goal: the kernel keeps only the
 three things that cannot be avoided — **address spaces, threads, IPC** — while
@@ -285,8 +286,41 @@ its fd table (0.4.0). The following are **explicitly deferred** to later stages:
 - scheduling: `futex` is a no-op for single-threaded programs, there is no real wait.
 
 The next step does not add more x86_64 system calls. It starts the hardware stage:
-an **AArch64 backend and a physical boot on the Redmi Note 5A (MSM8917)**, using
+an **AArch64 backend and a physical boot on the Redmi Note 5A (MSM8937)**, using
 `fastboot boot` (no partition writes); the first milestone is lighting up the display.
+
+## AArch64 device bring-up (in progress)
+
+The main line is still x86_64. `aarch64/` is a parallel bring-up package whose goal is
+moving the same kernel onto a Xiaomi Redmi Note 5A (MSM8937, bootloader unlocked, rooted),
+with **lighting up the display** as the first milestone. It is a separate workspace
+because the target triple, linker script, boot assembly and board wiring differ
+completely; today it only holds what booting requires — serial log, identity MMU
+mapping, exception vectors, the generic timer, device tree parsing (memory, serial,
+LK's continuous-splash framebuffer) and a **framebuffer text console**: the phone's
+debug UART needs soldering, so the panel itself is the kernel console.
+
+```bash
+make aarch64        # build and convert to an arm64 Linux Image
+make aarch64-run    # boot under QEMU virt (cortex-a53)
+make aarch64-test   # headless assertions: EL1 / MMU / timer / BRK round-trip
+```
+
+The image carries a 64-byte Image header, so QEMU can load it with `-kernel` and it is
+also the kernel section of an Android boot image. On the phone, `tools/mkbootimg`
+(a Rust tool, no python needed) keeps the stock boot.img as a template and replaces
+only the kernel section:
+
+```bash
+make aarch64-bootimg BOOT_TEMPLATE=/path/to/stock-boot.img BOOT_DTB=/path/to/fdt.dtb
+fastboot boot aarch64/target/mhk-boot.img
+```
+
+`fastboot boot` loads the image into RAM only — no partition is written and a reboot
+restores the stock system. The template supplies page_size, section addresses, cmdline
+and the official device tree; 2017-era LK is picky about all of them. Next up: parse the
+DTB for memory/serial/framebuffer parameters and light the panel through the MDSS
+framebuffer LK has already initialized.
 
 ## Quick start
 
@@ -411,7 +445,12 @@ user/                        User-space package (no_std, own workspace)
   x86_64-user.json           User-space target spec
   glibc/hello.c              Linux ABI acceptance program (host gcc, static glibc)
   glibc/filetest.c           VFS + fd table acceptance program (open/read/fstat/readdir)
-tests/               Headless QEMU integration test (integration.sh) and Linux ABI check (linux-compat.sh)
+aarch64/                     AArch64 bring-up package (separate workspace)
+  src/boot.S                 Image header, boot assembly, exception vectors
+  src/arch/                  PL011 UART, MMU, exception dispatch, generic timer
+  link.ld                    Linker script (base overridable via --defsym; 0x80008000 on the phone)
+tools/mkbootimg/             Host tool: pack/inspect Android boot images (Rust, no python)
+tests/               Headless QEMU tests: integration.sh, linux-compat.sh, aarch64-boot.sh
 .github/workflows/   CI (build/format/Clippy/integration/bench/version/release)
 x86_64-blog_os.json  Kernel target spec (no_std, soft float, redzone off)
 .cargo/config.toml   build-std, JSON target, QEMU runner

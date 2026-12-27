@@ -1,3 +1,7 @@
 /target
 # 用户态程序包（user/）是独立 workspace，产物同样不入库
 /user/target
+# AArch64 引导内核（aarch64/）同样是独立 workspace
+/aarch64/target
+# 主机侧打包工具
+/tools/mkbootimg/target

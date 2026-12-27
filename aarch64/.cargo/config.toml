@@ -1,0 +1,7 @@
+[build]
+target = "aarch64-unknown-none"
+
+# `aarch64-unknown-none` 的 rust-std 由 rustup 提供（`rustup target add`），
+# 因此这里不需要 build-std。链接脚本放在本包根目录，用 `-Tlink.ld` 相对路径引用。
+[target.aarch64-unknown-none]
+rustflags = ["-C", "link-arg=-Tlink.ld"]

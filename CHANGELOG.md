@@ -5,6 +5,66 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [未发布]
+
+**主题：AArch64 真机 bring-up——小米 Redmi Note 5A（MSM8937）的引导骨架。**
+
+### 新增
+
+- **`aarch64/` 引导包（独立 workspace）**：arm64 Linux Image 镜像（64 字节头，
+  `text_offset` 0x80000）既能被 QEMU `-kernel` 装载，也能直接做 Android boot
+  image 的 kernel 段；启动汇编负责 EL2→EL1 降级、栈与 BSS、向量表、
+  FP/SIMD 放行，并把引导器经 x0 传入的 DTB 指针保存下来。
+- **PL011 串口 + `log` 门面**：引导期的全部日志走 0x0900_0000 的轮询输出。
+- **MMU 恒等映射**：39 位 VA、4 KiB 粒度、四个 1 GiB 块描述符覆盖 0~4 GiB
+  （低 1 GiB 设备内存，其余普通内存），TCR/MAIR/TTBR0 与 SCTLR 全部实跑校验。
+- **异常向量表**：16 个入口 + 统一的寄存器/ESR/FAR/ELR/SPSR 栈帧；BRK 自检
+  验证「向量表 → 保存现场 → 处理器 → eret 返回」闭环，未处理异常打印现场后停机。
+- **generic timer**：读 CNTFRQ/CNTPCT，自检要求频率非零且计数确实在前进。
+- **设备树（FDT）解析（`aarch64/src/fdt.rs`）**：直接在大端 token 流上走一遍，
+  取出 `/memory` 的 `reg`、`/chosen` 的 `bootargs`/`stdout-path` 与
+  `/reserved-memory` 各区间，并自动认出 LK 的连续 splash 帧缓冲
+  （`ugglite` 上是 `splash_region@83000000`）——真机的内存布局、debug 串口与
+  屏幕都只能从这里得到。QEMU 下断言内存 `0x40000000 + 1024 MiB` 与 PL011 的
+  `stdout-path`。
+- **`tools/mkbootimg`（Rust，无 python 依赖）**：Android boot image v0/v1/v2
+  的打包与查看，支持 `--template` 从原厂镜像继承 page_size、各段地址、cmdline
+  与官方设备树；内置最小 gzip+cpio 空 ramdisk（deflate stored 块，零依赖）。
+- **`make aarch64` / `aarch64-run` / `aarch64-test` / `aarch64-bootimg`**，
+  以及 `tests/aarch64-boot.sh` 对 EL1、MMU、timer、BRK 闭环的串口断言。
+
+- **帧缓冲终端（`aarch64/src/arch/fb.rs`）**：直接写 LK 连续 splash 的取存区
+  （`ugglite` 上是 0x90000000 / 20 MiB，从设备树 `reg` 读出），8x8 点阵字体
+  放大 2 倍上屏；写完用 `DC CVAC` 做 cache clean（MDP 是 DMA master）。
+  手机上 debug UART 要焊线，因此帧缓冲同时充当**日志 sink**：内核的启动日志
+  直接显示在屏幕上，串口仅在平台确有 PL011（QEMU）时才启用。
+- **引导信息保存**：boot.S 在 BSS 清零后落盘引导器给的 DTB 指针与 SCTLR_EL1
+  （后者用来判断 LK 是否已经关掉 MMU/缓存）。
+- **真机链接与打包**：`link-phone.ld`（基址 0x80008000 = boot image 的
+  `kernel_addr`，rust-lld 不认 `--defsym` 覆盖，故用独立脚本）；镜像补齐到
+  256 KiB，避免 LK 把设备树紧接 kernel 摆放时盖掉 `.bss` 与引导栈。
+
+- **黑匣子与看门狗兜底**：手机上没有可见输出（LK 跳转前会关屏），内核把启动日志
+  写进 splash 保留区尾部（`0x91200000`，Android 不会映射），并做 `DC CVAC`；
+  复位改走「先武装 APSS watchdog（`0x0B017000`）再试 PSCI」，PSCI 不灵时看门狗
+  兜底热复位——只有热复位才能保住 DRAM 里的日志，供 `root + /dev/mem` 取证。
+- **boot image v2 头**：AOSP 的 v1/v2 字段是 packed `u32 + u64 + u32`，
+  `header_size = 1648/1660`、`dtb_size @1648`、`dtb_addr @1652`。真机报
+  `dtb not found` 的根因就在这里（v0 头没有这两个字段），已修正并补充
+  `--no-qcdt`（v2 的 dtb 段按 AOSP 约定放裸 FDT）。
+- **PSCI 自保与探针镜像**：内核自检通过后 30 s 自动 `SYSTEM_RESET` 回 Android，
+  所有失败路径 3 s 后复位——设备不会再停在黑屏状态像变砖。conduit 按设备树
+  `/psci/method` 选择（QEMU `hvc` / 真机 `smc`，选错会触发未定义异常）。
+  `--features probe` 构建最小探针镜像：只读设备树 + 3 s 后复位，用来区分
+  「LK 没交出控制权」与「内核跑了但屏幕没亮」。
+- **QCDT 打包**：`fastboot boot` 时高通 LK 只认 boot image 尾部的 QCDT 表，
+  塞裸 FDT 会报 `dtb not found`；`mkbootimg` 现在按 DTB 自己的
+  `qcom,msm-id` 生成表项（同一份 DTB 复用，rev 覆盖 0..=0x20）。
+  `--no-ramdisk` 把 ramdisk 置 0，使「从镜像起始」与「从 kernel 起始」两种
+  DTB 偏移算法重合。
+- **主机工具免 cargo**：`tools/mkbootimg` 直接用 `rustc` 编译（仓库根的
+  `build-std` 是给自定义目标准备的，在主机三元组上会撞上 E0152）。
+
 ## [0.4.0] - 2026-12-26
 
 **主题：VFS 与 fd 表——只读 ramfs 接入 Linux ABI，glibc 的 `open`/`read`/`fstat`/`readdir` 真跑通。**

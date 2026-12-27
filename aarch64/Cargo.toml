@@ -1,0 +1,24 @@
+[package]
+name = "mhk_aarch64"
+version = "0.4.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+# 自成 workspace：目标三元组、链接脚本与 x86_64 内核（`../Cargo.toml`）完全不同，
+# 两者不能放在同一个 workspace 里（否则 cargo 会用同一份 target/ 与配置）。
+[workspace]
+
+[features]
+default = []
+# 最小探针：只验证引导器是否把控制权交给了内核，3 秒后 PSCI 复位
+# （见 src/main.rs，用于区分「内核没跑起来」与「跑了但屏幕没亮」）
+probe = []
+
+[dependencies]
+log = { version = "0.4", default-features = false }
+# 8x8 点阵字体（no_std、纯查表），帧缓冲终端用
+font8x8 = { version = "0.3", default-features = false, features = ["unicode"] }
+
+[profile.release]
+panic = "abort"
+opt-level = 2

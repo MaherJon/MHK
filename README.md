@@ -3,6 +3,7 @@
 [中文](README.md) | [English](README.en.md) | [Русский](README.ru.md)
 
 > 当前版本：**0.4.0** · 许可证：GPL-3.0-only · 平台：x86_64（`no_std`，纯 Rust）
+> · AArch64 真机 bring-up（Redmi Note 5A / MSM8937，进行中）
 
 MAHE 品牌的 x86_64 微内核。设计目标：内核只保留**地址空间、线程、IPC**这三件
 不可回避的事，其余能力（控制台、驱动、文件系统）以服务形式运行在消息循环上。
@@ -254,8 +255,37 @@ GNU 兼容的阶段性目标到此完成：静态 glibc 程序能在 ring3 启�
 - 调度：`futex` 在单线程下直接放行，没有真正的线程等待语义。
 
 下一步不从 x86_64 继续加系统调用，而是开启硬件阶段：**AArch64 后端与
-Redmi Note 5A（MSM8917）真机启动**，使用 `fastboot boot` 临时启动不改分区，
-首个里程碑是屏幕点亮。
+Redmi Note 5A（`ugglite` / MSM8937）真机启动**，使用 `fastboot boot` 临时启动
+不改分区，首个里程碑是屏幕点亮。
+
+## AArch64 真机 bring-up（进行中）
+
+主线仍是 x86_64。`aarch64/` 是并行的引导包，目标是把同一套内核搬到小米
+Redmi Note 5A（`ugglite` / MSM8937）上，第一个里程碑是**屏幕点亮**。
+它独立成 workspace：目标三元组、链接脚本、启动汇编与板级接线跟 x86 侧完全
+不同，目前只有引导必需的几件事——串口日志、MMU 恒等映射、异常向量表、
+generic timer、设备树解析（内存/串口/LK 连续 splash 帧缓冲）与**帧缓冲文本
+终端**：手机上 debug UART 要焊线，所以屏幕直接当控制台，内核日志上屏。
+
+```bash
+make aarch64        # 编译并转成 arm64 Linux Image
+make aarch64-run    # QEMU virt（cortex-a53）启动
+make aarch64-test   # 无头断言：EL1 / MMU / timer / BRK 异常闭环
+```
+
+镜像带 64 字节 Image 头：QEMU 可以直接 `-kernel` 装载，它同时也是 Android
+boot image 的 kernel 段。真机侧用 `tools/mkbootimg`（Rust 实现，不依赖
+python）拿原厂 boot.img 当模板，只替换 kernel 段：
+
+```bash
+make aarch64-bootimg BOOT_TEMPLATE=/path/to/stock-boot.img BOOT_DTB=/path/to/fdt.dtb
+fastboot boot aarch64/target/mhk-boot.img
+```
+
+`fastboot boot` 只把镜像装进内存启动，不写任何分区，重启即回原厂系统。
+模板提供 page_size、各段地址、cmdline 与官方设备树——2017 年的 LK 对这些
+字段最挑剔。下一步：解析 DTB 取内存/串口/framebuffer 参数，复用 LK 已经
+初始化好的 MDSS 帧缓冲把屏幕点亮。
 
 ## 快速开始
 
@@ -374,7 +404,12 @@ user/                        用户态程序包（no_std，自成 workspace）
   x86_64-user.json           用户态目标规格
   glibc/hello.c              Linux ABI 验收程序（主机 gcc 静态链接 glibc）
   glibc/filetest.c           VFS + fd 表验收程序（open/read/fstat/readdir）
-tests/               无头 QEMU 集成测试（integration.sh）与 Linux 兼容验收（linux-compat.sh）
+aarch64/                     AArch64 引导包（独立 workspace）
+  src/boot.S                 Image 头、启动汇编、异常向量表
+  src/arch/                  PL011 串口、MMU、异常分发、generic timer
+  link.ld                    链接脚本（镜像基址可 --defsym 覆盖，真机 0x80008000）
+tools/mkbootimg/             主机工具：Android boot image 打包/查看（Rust，无 python 依赖）
+tests/               无头 QEMU 测试：integration.sh、linux-compat.sh、aarch64-boot.sh
 .github/workflows/   CI（构建/格式/Clippy/集成测试/基准/版本校验/发布）
 x86_64-blog_os.json  内核目标规格（no_std、软浮点、关闭 redzone）
 .cargo/config.toml   build-std、json target、QEMU runner

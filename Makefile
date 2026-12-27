@@ -4,7 +4,37 @@
 TARGET   := x86_64-blog_os.json
 VERSION  := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
 
-.PHONY: all user glibc-hello check build release run debug selftest ipc-selftest test linux-compat bench version-check fmt lint clean
+# AArch64 引导内核（aarch64/，独立 workspace）。产物是 arm64 Linux Image，
+# 既能被 QEMU `-kernel` 直接装载，也是 Android boot image 的 kernel 段。
+AARCH64_DIR  := aarch64
+AARCH64_TGT  := aarch64-unknown-none
+AARCH64_ELF  := $(AARCH64_DIR)/target/$(AARCH64_TGT)/release/mhk_aarch64
+AARCH64_IMG  := $(AARCH64_ELF).img
+# 镜像补齐大小：必须不小于内核运行时足迹（.bss + 64 KiB 引导栈，约 124 KiB）。
+# LK 会把设备树紧接在 kernel 段之后摆放，若声明给 boot image 的 kernel_size
+# 小于运行时足迹，设备树会直接盖掉 .bss 与栈。
+AARCH64_IMG_PAD := 262144
+# rustup 的 llvm-tools-preview 自带 llvm-objcopy（主机 binutils 未必支持 aarch64）
+LLVM_OBJCOPY := $(shell rustc --print sysroot)/lib/rustlib/$(shell rustc -vV | sed -n 's/^host: //p')/bin/llvm-objcopy
+# 链接脚本：默认 link.ld（基址 0x40080000，QEMU virt）；
+# 真机用 link-phone.ld（基址 0x80008000 = boot image 的 kernel_addr）。
+# RUSTFLAGS 会覆盖 .cargo/config.toml 里的 rustflags，所以这里要给全。
+AARCH64_LD := link.ld
+AARCH64_RUSTFLAGS := -C link-arg=-T$(AARCH64_LD)
+# 构建特性（例如 probe：最小探针镜像）
+AARCH64_FEATURES ?=
+# 打包产物名（probe 镜像用 mhk-probe-boot.img，避免覆盖正式镜像）
+BOOT_OUT ?= mhk-boot.img
+# 真机打包用的原厂 boot.img（继承 page_size/地址/cmdline）与设备树
+BOOT_TEMPLATE ?=
+BOOT_DTB ?=
+# 主机工具：直接 rustc 编译。用 cargo 会继承仓库根的 build-std（给自定义
+# 目标准备的），在主机三元组上会把 core/alloc 从源码编一遍再撞上预编译
+# std（E0152 duplicate lang item）。
+MKBootimg    := tools/mkbootimg
+MKBootimgBin := $(MKBootimg)/target/mkbootimg
+
+.PHONY: all user glibc-hello check build release run debug selftest ipc-selftest test linux-compat bench version-check fmt lint clean aarch64 aarch64-run aarch64-test aarch64-bootimg aarch64-probe-bootimg mkbootimg mkbootimg-test
 
 all: build
 
@@ -86,6 +116,69 @@ bench: user
 	cargo bootimage --release --features bench
 	bash tests/bench.sh target/x86_64-blog_os/release/bootimage-MHK_kernel.bin
 
+## AArch64 引导内核：编译后转成 arm64 Linux Image（带 64 字节 Image 头）。
+##
+## 用的是 rustup 已安装的 aarch64-unknown-none 标准库，不需要 build-std。
+## 真机要按 boot image 的 kernel_addr 链接：make aarch64 AARCH64_LD=link-phone.ld
+aarch64:
+	# 链接脚本变化 cargo 感知不到，强制重编这个小 crate
+	@touch $(AARCH64_DIR)/src/main.rs
+	cd $(AARCH64_DIR) && RUSTFLAGS='$(AARCH64_RUSTFLAGS)' cargo build --release \
+		$(if $(AARCH64_FEATURES),--features $(AARCH64_FEATURES))
+	$(LLVM_OBJCOPY) -O binary $(AARCH64_ELF) $(AARCH64_IMG)
+	@cur=$$(stat -c%s $(AARCH64_IMG)); \
+	if [ $$cur -lt $(AARCH64_IMG_PAD) ]; then \
+		truncate -s $(AARCH64_IMG_PAD) $(AARCH64_IMG); \
+		echo "  补齐 $$cur -> $(AARCH64_IMG_PAD) 字节（给 LK 摆放设备树留位）"; \
+	fi
+	@ls -l $(AARCH64_IMG)
+
+## QEMU virt 启动（退出：Ctrl-A X）
+aarch64-run: aarch64
+	qemu-system-aarch64 -M virt -cpu cortex-a53 -m 1G -nographic -kernel $(AARCH64_IMG)
+
+## 无头引导断言：EL1、MMU、generic timer、BRK 异常闭环、进入 idle
+aarch64-test: aarch64
+	bash tests/aarch64-boot.sh $(AARCH64_IMG)
+
+## 打 Android boot image（真机 `fastboot boot` 用）：
+##   make aarch64-bootimg BOOT_TEMPLATE=stock-boot.img BOOT_DTB=fdt.dtb
+## 模板提供 page_size、kernel/ramdisk/tags 地址与 cmdline；设备树单独给（这台
+## 机器的 boot 分区里没有 DTB，DTB 来自 bootloader 自己的分区）。
+## 内部强制用 link-phone.ld 链接（基址 = kernel_addr），避免误用 QEMU 基址。
+aarch64-bootimg:
+	@test -n "$(BOOT_TEMPLATE)" || { \
+		echo "用法：make aarch64-bootimg BOOT_TEMPLATE=/path/to/stock-boot.img BOOT_DTB=/path/to/fdt.dtb"; exit 1; }
+	@test -n "$(BOOT_DTB)" || { \
+		echo "缺少 BOOT_DTB：从手机 /sys/firmware/fdt 取一份（adb exec-out cat /sys/firmware/fdt > fdt.dtb）"; exit 1; }
+	$(MAKE) aarch64 AARCH64_LD=link-phone.ld
+	$(MAKE) mkbootimg
+	$(MKBootimgBin) \
+		--kernel $(abspath $(AARCH64_IMG)) \
+		--template $(abspath $(BOOT_TEMPLATE)) \
+		--dtb $(abspath $(BOOT_DTB)) \
+		--no-ramdisk \
+		--output $(abspath $(AARCH64_DIR)/target/$(BOOT_OUT))
+	@ls -l $(AARCH64_DIR)/target/$(BOOT_OUT)
+
+## 最小探针镜像（feature = probe）：不做 MMU/显示/串口，3 秒后 PSCI 复位。
+## 用于区分「LK 没把控制权交给内核」与「内核跑了但屏幕没亮」：
+## 看到设备自动重启回 Android，就说明内核确实执行了。
+aarch64-probe-bootimg:
+	$(MAKE) aarch64-bootimg AARCH64_FEATURES=probe BOOT_OUT=mhk-probe-boot.img
+
+## 主机工具 mkbootimg（Rust 实现，不依赖 python）
+mkbootimg:
+	@mkdir -p $(MKBootimg)/target
+	rustc -O --edition 2024 -o $(MKBootimgBin) $(MKBootimg)/src/main.rs
+	@echo "  已生成 $(MKBootimgBin)"
+
+## 主机工具自检（boot image 头往返 + 最小 ramdisk）
+mkbootimg-test:
+	@mkdir -p $(MKBootimg)/target
+	rustc --test -O --edition 2024 -o $(MKBootimg)/target/mkbootimg-test $(MKBootimg)/src/main.rs
+	$(MKBootimg)/target/mkbootimg-test
+
 ## 版本一致性校验：内核/用户 Cargo.toml、Cargo.lock、三份 README、CHANGELOG
 ## 必须指向同一个版本号。发布 tag（vX.Y.Z）与 Cargo.toml 的比较在 CI 里做。
 version-check:
@@ -94,6 +187,7 @@ version-check:
 	check() { grep -q -- "$$1" "$$2" || { echo "  ✗ $$2 缺少：$$1"; exit 1; }; echo "  ✓ $$2"; }; \
 	check "^version = \"$(VERSION)\"" Cargo.toml; \
 	check "^version = \"$(VERSION)\"" user/Cargo.toml; \
+	check "^version = \"$(VERSION)\"" aarch64/Cargo.toml; \
 	grep -A2 '^name = "MHK_kernel"' Cargo.lock | grep -q "version = \"$(VERSION)\"" \
 		|| { echo "  ✗ Cargo.lock: MHK_kernel 不是 $(VERSION)（先跑一次 cargo check）"; exit 1; }; \
 	echo "  ✓ Cargo.lock"; \
@@ -104,16 +198,24 @@ version-check:
 	check "^## \[$(VERSION)\]" CHANGELOG.md; \
 	echo "版本一致性校验通过"
 
-## 格式检查（内核 + 用户程序两个 workspace）
+## 格式检查（内核 + 用户程序 + AArch64 引导内核 + 主机工具）
 fmt:
 	cargo fmt --all -- --check
 	cd user && cargo fmt -- --check
+	cd $(AARCH64_DIR) && cargo fmt -- --check
+	rustfmt --check --edition 2024 $(MKBootimg)/src/main.rs
 
-## Clippy（警告视为错误；内核 + 用户程序）
+## Clippy（警告视为错误；内核 + 用户程序 + AArch64 引导内核）
+## 主机工具是单个 rustc 文件，用 -D warnings 编译一遍即可
 lint: user
 	cargo clippy --target $(TARGET) -- -D warnings
 	cd user && cargo clippy --release -- -D warnings
+	cd $(AARCH64_DIR) && cargo clippy --release -- -D warnings
+	@mkdir -p $(MKBootimg)/target
+	rustc -O --edition 2024 -D warnings -o $(MKBootimg)/target/lint-check $(MKBootimg)/src/main.rs
 
 clean:
 	cargo clean
 	cd user && cargo clean
+	cd $(AARCH64_DIR) && cargo clean
+	rm -rf $(MKBootimg)/target
