@@ -48,10 +48,9 @@
   写进 splash 保留区尾部（`0x91200000`，Android 不会映射），并做 `DC CVAC`；
   复位改走「先武装 APSS watchdog（`0x0B017000`）再试 PSCI」，PSCI 不灵时看门狗
   兜底热复位——只有热复位才能保住 DRAM 里的日志，供 `root + /dev/mem` 取证。
-- **boot image v2 头**：AOSP 的 v1/v2 字段是 packed `u32 + u64 + u32`，
-  `header_size = 1648/1660`、`dtb_size @1648`、`dtb_addr @1652`。真机报
-  `dtb not found` 的根因就在这里（v0 头没有这两个字段），已修正并补充
-  `--no-qcdt`（v2 的 dtb 段按 AOSP 约定放裸 FDT）。
+- **boot image v1/v2 头**：AOSP 的 v1/v2 字段是 packed `u32 + u64 + u32`，
+  `header_size = 1648/1660`、`dtb_size @1648`、`dtb_addr @1652`（原先按 8/8/8
+  字节写，偏移全错）；另加 `--no-qcdt` 让 v2 的 dtb 段放裸 FDT。
 - **真机串口后端**：`feature = "uart-dm"` 实现 Qualcomm UART DM（`0x078af000`）的 TX，
   刻意不做初始化（沿用 LK 已配置的 115200 8N1，写错 CR/MR 会把 TX 关掉且无从排查）；
   后端由特性在 PL011 与 UART DM 之间切换，真机构建默认打开。
@@ -60,11 +59,13 @@
   `/psci/method` 选择（QEMU `hvc` / 真机 `smc`，选错会触发未定义异常）。
   `--features probe` 构建最小探针镜像：只读设备树 + 3 s 后复位，用来区分
   「LK 没交出控制权」与「内核跑了但屏幕没亮」。
-- **QCDT 打包**：`fastboot boot` 时高通 LK 只认 boot image 尾部的 QCDT 表，
-  塞裸 FDT 会报 `dtb not found`；`mkbootimg` 现在按 DTB 自己的
-  `qcom,msm-id` 生成表项（同一份 DTB 复用，rev 覆盖 0..=0x20）。
-  `--no-ramdisk` 把 ramdisk 置 0，使「从镜像起始」与「从 kernel 起始」两种
-  DTB 偏移算法重合。
+- **Image.gz-dtb 打包（真机 `dtb not found` 的真因）**：这台 MSM8937 的 boot image
+  是「gzip 压缩内核 + 紧随其后的裸 FDT」，没有独立 dtb 段。实测原厂镜像：
+  v0 头、page 2048、`kernel_size = 0xac8b29`(11.3 MB)，内核段以 `1f 8b 08 00` 开头，
+  FDT 魔数紧贴 gzip 流末尾。`mkbootimg` 新增 `--append-dtb`（内核段 =
+  `gzip(Image)` + 裸 FDT），真机构建默认 `BOOT_HEADER_VERSION=0`、`BOOT_APPEND_DTB=1`，
+  与原厂逐字节同构。QCDT 表、header v2 独立 dtb 段两条路都不适用于本机
+  （保留实现，用 `BOOT_QCDT=1` / `BOOT_HEADER_VERSION=2` 可切回）。
 - **主机工具免 cargo**：`tools/mkbootimg` 直接用 `rustc` 编译（仓库根的
   `build-std` 是给自定义目标准备的，在主机三元组上会撞上 E0152）。
 

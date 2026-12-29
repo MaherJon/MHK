@@ -261,21 +261,33 @@ Redmi Note 5A（`ugglite` / MSM8937）真机启动**，使用 `fastboot boot` �
 ## AArch64 真机 bring-up（进行中）
 
 主线仍是 x86_64。`aarch64/` 是并行的引导包，目标是把同一套内核搬到小米
-Redmi Note 5A（`ugglite` / MSM8937）上，第一个里程碑是**屏幕点亮**。
-它独立成 workspace：目标三元组、链接脚本、启动汇编与板级接线跟 x86 侧完全
-不同，目前只有引导必需的几件事——串口日志、MMU 恒等映射、异常向量表、
-generic timer、设备树解析（内存/串口/LK 连续 splash 帧缓冲）与**帧缓冲文本
-终端**：手机上 debug UART 要焊线，所以屏幕直接当控制台，内核日志上屏。
+Redmi Note 5A（`ugglite` / MSM8937）上，第一个里程碑是**屏幕点亮**。它独立成
+workspace：目标三元组、链接脚本、启动汇编与板级接线跟 x86 侧完全不同。
+
+目前实现的引导所需能力：
+
+- 64 字节 arm64 Image 头（QEMU `-kernel` 与 Android boot image 共用）、
+  EL2→EL1 降级、16 入口异常向量表
+- MMU：39 位 VA、4 KiB 粒度，低 1 GiB 按 Device 属性（外设寄存器不能走缓存），
+  其余按普通内存
+- 设备树解析：`/memory`、`/chosen`、`/reserved-memory`（含 LK 连续 splash 帧缓冲）、
+  `/psci`
+- **帧缓冲文本终端**：直接写 LK 留下的 splash 取存区，日志上屏；
+  另有**黑匣子**把同一份日志写进保留区尾部，供复位后取证
+- 串口双后端：QEMU 用 PL011，真机用 Qualcomm UART DM（`feature = "uart-dm"`，
+  沿用 LK 已初始化的 115200 8N1，不碰寄存器配置）
+- **自保复位**：失败路径 3 s、自检通过后 30 s 自动复位回 Android（PSCI，失败时
+  APSS 看门狗兜底），避免内核挂在黑屏上
 
 ```bash
-make aarch64        # 编译并转成 arm64 Linux Image
-make aarch64-run    # QEMU virt（cortex-a53）启动
-make aarch64-test   # 无头断言：EL1 / MMU / timer / BRK 异常闭环
+make aarch64            # 编译并转成 arm64 Linux Image
+make aarch64-run        # QEMU virt（cortex-a53）启动
+make aarch64-test       # 无头断言 9 项：EL1/MMU/DTB/timer/BRK/光栅化/自检
 ```
 
-镜像带 64 字节 Image 头：QEMU 可以直接 `-kernel` 装载，它同时也是 Android
-boot image 的 kernel 段。真机侧用 `tools/mkbootimg`（Rust 实现，不依赖
-python）拿原厂 boot.img 当模板，只替换 kernel 段：
+真机镜像用 `tools/mkbootimg`（Rust 实现，不依赖 python）以原厂 boot.img 为模板
+打包，布局与原厂**逐字节同构**：v0 头、page 2048、内核段 = `gzip(Image)` + 裸 FDT
+（即 `Image.gz-dtb`，LK 解压 gzip 流后紧接着找 FDT 魔数）。
 
 ```bash
 make aarch64-bootimg BOOT_TEMPLATE=/path/to/stock-boot.img BOOT_DTB=/path/to/fdt.dtb
@@ -283,9 +295,10 @@ fastboot boot aarch64/target/mhk-boot.img
 ```
 
 `fastboot boot` 只把镜像装进内存启动，不写任何分区，重启即回原厂系统。
-模板提供 page_size、各段地址、cmdline 与官方设备树——2017 年的 LK 对这些
-字段最挑剔。下一步：解析 DTB 取内存/串口/framebuffer 参数，复用 LK 已经
-初始化好的 MDSS 帧缓冲把屏幕点亮。
+当前进度：镜像已能通过 LK 的设备树检查并跳转，但屏幕仍黑、PSCI 与看门狗复位
+尚未生效，因此下一步是接上 debug UART（驱动已就绪）取得第一条日志，再自行
+初始化 MDSS/DSI 点亮面板。设备事实、踩坑与路线见
+[HANDOFF-ugglite.md](HANDOFF-ugglite.md)。
 
 ## 快速开始
 
@@ -319,6 +332,9 @@ make run                                                    # 构建并在 QEMU 
 | `make bench` | 微基准（release 镜像）：syscall 往返、上下文切换、agent 指令吞吐 |
 | `make version-check` | 校验 Cargo/README/CHANGELOG 的版本号一致 |
 | `make fmt` / `make lint` | 格式检查 / Clippy（内核 + 用户程序） |
+| `make aarch64` / `aarch64-run` / `aarch64-test` | AArch64：编译成 Linux Image / QEMU 启动 / 无头断言 |
+| `make aarch64-bootimg` / `aarch64-probe-bootimg` | 打真机 boot image（`Image.gz-dtb` 布局）/ 最小探针镜像 |
+| `make mkbootimg` / `mkbootimg-test` | 构建主机打包工具 / 它的单元测试 |
 
 ## 控制台与 shell
 

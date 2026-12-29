@@ -295,21 +295,35 @@ The main line is still x86_64. `aarch64/` is a parallel bring-up package whose g
 moving the same kernel onto a Xiaomi Redmi Note 5A (MSM8937, bootloader unlocked, rooted),
 with **lighting up the display** as the first milestone. It is a separate workspace
 because the target triple, linker script, boot assembly and board wiring differ
-completely; today it only holds what booting requires — serial log, identity MMU
-mapping, exception vectors, the generic timer, device tree parsing (memory, serial,
-LK's continuous-splash framebuffer) and a **framebuffer text console**: the phone's
-debug UART needs soldering, so the panel itself is the kernel console.
+completely.
+
+What is in place for booting today:
+
+- 64-byte arm64 Image header (shared by QEMU `-kernel` and the Android boot image
+  kernel section), EL2→EL1 drop, a 16-entry exception vector table
+- MMU: 39-bit VA, 4 KiB granule, low 1 GiB mapped as Device memory (peripheral
+  registers must not be cached), the rest as normal memory
+- device tree parsing: `/memory`, `/chosen`, `/reserved-memory` (including LK's
+  continuous-splash framebuffer) and `/psci`
+- **framebuffer text console**: writes straight into the splash carveout LK leaves
+  behind, so kernel logs land on the panel; a **black box** mirrors the same log to
+  the tail of that carveout for post-reset forensics
+- two serial backends: PL011 on QEMU, Qualcomm UART DM on the phone
+  (`feature = "uart-dm"`, reusing the 115200 8N1 setup LK already programmed)
+- **self-recovery**: automatic reset back to Android 3 s after any failure and 30 s
+  after the self-test (PSCI, with the APSS watchdog as a fallback) so a hung kernel
+  never leaves the phone sitting on a black screen
 
 ```bash
-make aarch64        # build and convert to an arm64 Linux Image
-make aarch64-run    # boot under QEMU virt (cortex-a53)
-make aarch64-test   # headless assertions: EL1 / MMU / timer / BRK round-trip
+make aarch64            # build and convert to an arm64 Linux Image
+make aarch64-run        # boot under QEMU virt (cortex-a53)
+make aarch64-test       # 9 headless assertions: EL1/MMU/DTB/timer/BRK/raster/self-test
 ```
 
-The image carries a 64-byte Image header, so QEMU can load it with `-kernel` and it is
-also the kernel section of an Android boot image. On the phone, `tools/mkbootimg`
-(a Rust tool, no python needed) keeps the stock boot.img as a template and replaces
-only the kernel section:
+The phone image is packed by `tools/mkbootimg` (Rust, no python) using the stock
+boot.img as a template, and is **byte-for-byte the same layout** as the stock one:
+v0 header, page 2048, kernel section = `gzip(Image)` + raw FDT (the classic
+`Image.gz-dtb`; LK gunzips the stream and then looks for the FDT magic right after it).
 
 ```bash
 make aarch64-bootimg BOOT_TEMPLATE=/path/to/stock-boot.img BOOT_DTB=/path/to/fdt.dtb
@@ -317,10 +331,11 @@ fastboot boot aarch64/target/mhk-boot.img
 ```
 
 `fastboot boot` loads the image into RAM only — no partition is written and a reboot
-restores the stock system. The template supplies page_size, section addresses, cmdline
-and the official device tree; 2017-era LK is picky about all of them. Next up: parse the
-DTB for memory/serial/framebuffer parameters and light the panel through the MDSS
-framebuffer LK has already initialized.
+restores the stock system. Status: the image now passes LK's device-tree check and
+gets control transferred, but the panel stays dark and neither PSCI nor the watchdog
+reset takes effect yet. The next step is wiring the debug UART (driver is ready) to
+get the first log line, then bringing up MDSS/DSI to light the panel. Device facts,
+pitfalls and the roadmap live in [HANDOFF-ugglite.md](HANDOFF-ugglite.md).
 
 ## Quick start
 
@@ -354,6 +369,9 @@ Common commands (see [Makefile](Makefile)):
 | `make bench` | Micro benchmarks on a release image: syscall round trip, context switch, agent throughput |
 | `make version-check` | Verify version consistency across Cargo/README/CHANGELOG |
 | `make fmt` / `make lint` | Format check / Clippy (kernel + user programs) |
+| `make aarch64` / `aarch64-run` / `aarch64-test` | AArch64: build a Linux Image / boot under QEMU / headless assertions |
+| `make aarch64-bootimg` / `aarch64-probe-bootimg` | Pack a phone boot image (`Image.gz-dtb` layout) / minimal probe image |
+| `make mkbootimg` / `mkbootimg-test` | Build the host packing tool / its unit tests |
 
 ## Console and shell
 

@@ -121,6 +121,34 @@ make aarch64-bootimg BOOT_TEMPLATE=/mnt/c/Users/mh130/stock-boot.img \
    并支持 `--no-ramdisk` / `--no-qcdt`
 5. 用 v2 头 + 裸 FDT / v2 头 + QCDT 两个变体再试：**不再报 dtb 错误，但设备黑屏且不复位**
 
+### 真正的根因（2026-12-29 用社区资料定位）
+社区 device tree（LineageOS `criticalerror99/android_device_xiaomi_ugglite`）的
+`BoardConfig.mk` 写着 `BOARD_KERNEL_IMAGE_NAME := Image.gz-dtb` —— 这台机器的
+boot image 是 **gzip 压缩内核 + 紧随其后的裸 FDT**，不是一个独立的 dtb 段。
+
+实测原厂 boot.img 完全吻合：
+- 头：v0、page 2048、`kernel_size=0xac8b29`(11.3 MB)、kernel@0x80008000、
+  ramdisk 801 KB @0x81000000、tags@0x80000100
+- 内核段前 4 字节 `1f 8b 08 00`（gzip），解压出 27 MB；
+- FDT 魔数 `d00dfeed` 紧贴 gzip 流末尾，`total_size=0x4938e`(300558)；
+  LK 还会在此之上追加 bootargs 等，所以手机里 `/sys/firmware/fdt` 是 300615 字节
+
+因此之前的所有尝试（QCDT 表放各种偏移、v2 头的独立 dtb 段）都不对路：内核段不是
+gzip，LK 解压这一步就失败/找不到 FDT，于是报 `dtb not found`。
+
+`mkbootimg` 已加 `--append-dtb`：内核段 = `gzip(Image)` + 裸 FDT，`kernel_size`
+覆盖两者（实测 `gzip(262187) + FDT(300615) = 562802`，FDT 魔数正好落在 gzip 流末尾）。
+Makefile 默认 `BOOT_HEADER_VERSION=0`、`BOOT_APPEND_DTB=1`，与原厂一致。
+
+### 可用的社区资料（都已核对过内容）
+- `criticalerror99/android_device_xiaomi_ugglite`：BoardConfig（基址/页大小/偏移/
+  cmdline/`Image.gz-dtb`）、fstab、init 脚本
+- `zainarbani/android_kernel_xiaomi_msm8937`：内核源码（`ugglite_defconfig`、
+  ILI9881C 面板驱动、MDSS/DSI 时序）——后续点亮屏幕的正确参数来源
+- postmarketOS 的 santoni（同平台）页面：UART 走 **GPIO 4(TX)/5(RX)**，测试点 TP29/TP30
+- Redmi 3s/5A 原理图 PDF：PM8937 GPIO 表明确 `GPIO_4 = UART_MSM_TX`，
+  即 debug 串口的 SoC 引脚是 GPIO4，ugglite 的测试点就接在它上面
+
 ### 当前状态（真机接口已暂停）
 - 现象：`fastboot boot` 之后屏幕全黑、设备不重启，只能长按电源恢复
 - **两条复位手段都没生效**：PSCI `SYSTEM_RESET`（smc）与 APSS 看门狗（`0x0B017000`，
