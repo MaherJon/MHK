@@ -5,3 +5,5 @@
 /aarch64/target
 # 主机侧打包工具
 /tools/mkbootimg/target
+# C 内核（kernel-c/）：构建产物
+/kernel-c/build

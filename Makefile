@@ -41,7 +41,7 @@ BOOT_DTB ?=
 MKBootimg    := tools/mkbootimg
 MKBootimgBin := $(MKBootimg)/target/mkbootimg
 
-.PHONY: all user glibc-hello check build release run debug selftest ipc-selftest test linux-compat bench version-check fmt lint clean aarch64 aarch64-run aarch64-test aarch64-bootimg aarch64-probe-bootimg mkbootimg mkbootimg-test
+.PHONY: all user glibc-hello check build release run debug selftest ipc-selftest test linux-compat bench version-check fmt lint clean aarch64 aarch64-run aarch64-test aarch64-bootimg aarch64-probe-bootimg mkbootimg mkbootimg-test c-kernel c-run c-test
 
 all: build
 
@@ -227,8 +227,22 @@ lint: user
 	@mkdir -p $(MKBootimg)/target
 	rustc -O --edition 2024 -D warnings -o $(MKBootimg)/target/lint-check $(MKBootimg)/src/main.rs
 
+## C 内核（kernel-c/，x86_64）：与 Rust 主线并存的独立构建系统
+##
+## 引导走 Multiboot1 + 两层结构（ELF32 加载器切长模式 → 0x200000 的 64 位 blob），
+## 不依赖外部 bootloader。当前进度：内存管理、中断与异常、抢占调度、ring3 系统调用。
+c-kernel:
+	$(MAKE) -C kernel-c kernel
+
+c-run:
+	$(MAKE) -C kernel-c run
+
+c-test:
+	$(MAKE) -C kernel-c test
+
 clean:
 	cargo clean
 	cd user && cargo clean
 	cd $(AARCH64_DIR) && cargo clean
 	rm -rf $(MKBootimg)/target
+	$(MAKE) -C kernel-c clean

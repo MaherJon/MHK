@@ -1,7 +1,157 @@
 # 交接文档：Redmi Note 5A（ugglite）AArch64 真机 bring-up
 
 > 面向接手的 agent（Codex）。读者默认没有任何本次会话的上下文。
-> 最后更新：2026-12-26，作者为 TraeCode 会话。**当前设备处于黑屏无响应状态，先看第 0 节。**
+> 最后更新：2026-12-29，作者为 TraeCode 会话。
+
+---
+
+## 阶段切换（2026-12-29）：全内核改用 C 重写
+
+用户决定放弃 Rust，**用 C 重写整个内核**。已确认的三条边界：
+
+1. **范围**：全内核（x86_64 的 GDT/IDT、帧分配、页表、调度、进程、IPC、VFS、
+   Linux ABI、agent 运行时要逐个迁到 C），不只是真机 bring-up
+2. **位置**：同仓库新建 `kernel-c/` 目录，与 Rust 树并存，各自独立构建
+3. **Rust 树**：保留到 C 版功能对齐之后再删（`make test` / `make linux-compat`
+   仍应保持可跑，作为行为对照）
+
+### 已完成（可运行，`make c-test` 全绿）
+
+`kernel-c/` 目前是一个能真正启动、并且带内存管理与异常处理框架的 C 内核：
+
+- **引导**：Multiboot1 + 两层结构。QEMU 的 `-kernel` 只接受 32 位 ELF
+  （`Cannot load x86-64 image, give a 32bit one`），所以
+  `boot/boot32.S` 是 ELF32 加载器（建恒等映射页表、开 PAE/LME、载入自己的
+  GDT、`ljmp` 进长模式），64 位内核经 `objcopy -O binary` 变成 blob，
+  作为 `.kernel64` 段链到 **0x200000**，加载器直接跳过去
+- **64 位侧**：`boot/start64.S` 按 `__bss_start..__bss_end` 清零 bss、建栈，
+  然后调 `kmain()`；`kernel/kmain.c` 串口初始化后按顺序接上各模块并跑自检
+- **目录结构**（按子系统划分，2026-12-30 整理）：
+  ```
+  kernel-c/
+  ├── Makefile
+  ├── boot/            引导与中断入口：boot32.S start64.S isr.S linker32/64.ld
+  ├── include/         公共头文件（types/io/kprintf/pmm/paging/…）
+  ├── arch/x86_64/     架构相关：gdt idt trap pic irq timer + switch.S usermode.S user_prog.S
+  ├── drivers/         设备驱动：serial.c（COM1）
+  ├── kernel/          内核核心：kmain kprintf panic sched syscall userland
+  ├── lib/             通用库：kstring.c
+  └── mm/              内存管理：pmm paging heap space
+  ```
+  构建产物按同一结构落在 `build/`（`build/mm/pmm.o` 等），并启用 `-MMD -MP`
+  跟踪头文件依赖——改一个 `.h` 会自动重编所有引用它的模块。
+- **模块**（逐个有实跑断言）：
+  | 文件 | 作用 |
+  |---|---|
+  | `drivers/serial.c` / `include/io.h` | COM1 115200 8N1 输出；端口/CR/MSR 内联封装 |
+  | `kernel/kprintf.c` | `%s %c %d %u %x %X %p`、`0` 填充与宽度；64 位除 10 用乘魔数实现，**不依赖 libgcc** |
+  | `arch/x86_64/gdt.c` | 自有 GDT：内核代码/数据、DPL=3 用户段、64 位 TSS（`rsp0` + IST1 双故障栈），`ltr` 装载 |
+  | `arch/x86_64/idt.c` / `boot/isr.S` / `arch/x86_64/trap.c` | 256 门 IDT；32 个异常桩 + 16 个 IRQ 桩（向量 32..47）统一栈帧；`int3`/`int 0x80` 只计数返回，#PF 可现场修复后 iret 重试，其余异常打印现场并 panic |
+  | `arch/x86_64/pic.c` / `irq.c` | 8259 重映射到 0x20/0x28；`irq_dispatch` 先 EOI 再处理（IRQ0 接定时器） |
+  | `arch/x86_64/timer.c` | 8254 PIT 通道 0，100 Hz（除数 11932），只做心跳计数 |
+  | `kernel/sched.c` / `arch/x86_64/switch.S` | 抢断式内核线程：每任务 16 KiB 独立栈，`switch_context` 换栈切换；5 tick 时间片轮转 |
+  | `mm/space.c` | 进程地址空间：独立 PML4 + 1 GiB 恒等大页（无 USER 位，ring3 访问被拒）+ 用户 4 KiB 页 |
+  | `kernel/syscall.c` / `arch/x86_64/usermode.S` | `int 0x80` 分发（write/exit）；`user_enter` 搭 iret 帧、切 CR3 进 CPL=3，`user_exit_to_kernel` 切回内核 CR3 与内核栈 |
+  | `kernel/userland.c` / `arch/x86_64/user_prog.S` | 把内嵌的用户程序（位置无关）拷到 0x400000 执行，返回 exit 码 |
+  | `mm/pmm.c` | Multiboot mmap → 4 KiB 帧位图分配器（可用位图 + 占用位图双图），管理范围限定在恒等映射的 1 GiB 以内 |
+  | `mm/paging.c` | 4 KiB 页映射/解映射、`translate`、**2 MiB 大页按需拆分** |
+  | `mm/heap.c` | bump 分配器，从 0x40000000 起按需取帧映射，`kmalloc/kcalloc` |
+  | `kernel/panic.c` | `kpanic`（打印后 `cli; hlt`）与 `KASSERT` |
+- **构建**：`make -C kernel-c` / `c-run` / `c-test`（根 Makefile 已加三个入口）
+- 实测串口（-m 128M）：
+  ```
+  gdt: loaded at 0x21a400, 7 slots, tss=0x28, ist1 top 0x21a360
+  idt: 256 gates loaded, #DF on IST1, syscall int 0x80
+  pic: remapped to 0x20/0x28, all 16 lines masked
+  pmm: 127 MiB usable, 125 MiB free, 32736 frames managed
+  gdt: reload ok (cs 0x8, ss 0x10, tr 0x28)
+  trap: #PF at 0x50000000 (read) repaired, retrying
+  idt: int3 / int 0x80 / #PF recovery ok
+  pic: mask/unmask readback ok
+  pmm: alloc/free ok
+  paging: 2 MiB -> 4 KiB split ok
+  paging: 4 KiB map/unmap ok
+  heap: allocation ok (8 KiB used, 12 KiB mapped)
+  timer: PIT 100 Hz (divisor 11932)
+  timer: 31 ticks observed, 6 context switches
+  sched: worker-a/b both ran (a=5.2e7, b=5.1e7 loops)
+  space: pml4 0x22c000 (kernel 0x102000), user code 0x400000 -> frame 0x22f000
+  hello from ring3
+  ring3: 2 syscalls from cpl=3, exit code 42
+  all self-tests passed
+  ```
+  `-m 1G` 下同样全绿（`262112 frames managed`），说明管理范围随内存图正确伸缩。
+  定时器断言的含义：0.3 s 内观察到 ≥30 个 tick、≥4 次上下文切换，且两个 worker
+  的循环计数同量级（a≈b），证明抢占是**公平轮转**而不是某个任务饿死。
+  ring3 断言的硬证据：用户 PML4 与内核 PML4 不同、用户 VA 0x400000 在用户空间
+  指向新帧而在内核空间是恒等映射，且两次系统调用帧里的 CS 都带 CPL=3
+  （若代码实际以 ring0 运行，`syscall_user_calls()` 会是 0 而直接 panic）。
+
+### 踩坑记录（C 侧）
+
+- Multiboot1 的 `flags/mem_lower/mem_upper` 是 **32 位**字段，用 `unsigned long`
+  读会把偏移读错（第一版就打出了 `0x8000ffff0001fb80` 这种垃圾数字）
+- 64 位内核走 `objcopy -O binary`，**`.bss` 不在文件里**：现在由 `boot/start64.S`
+  用 `__bss_start/__bss_end` 手工清零，栈和位图都放 `.bss`，镜像里不再有空洞
+- **`boot/start64.S` 里清零 `.bss` 会踩掉 `%rdi/%rsi`**：它们正是加载器传进来的
+  Multiboot 指针和页表基址。第一版没保存，结果 `pmm` 读到全 0 的标志位、
+  `paging_root` 拿到的是 `__bss_end`（串口里 `page tables: 0x2161a0` 就是线索），
+  必须先 `movq %rdi,%rbx / %rsi,%r12` 存起来再清零
+- 长模式下改 CS 只能靠 far return：`pushq $0x08; leaq 1f(%rip),%rax;
+  pushq %rax; lretq`，`lgdt` 之后必须立刻做一次，否则还在用加载器的代码段
+- 不压错误码的异常要让桩自己 `pushq $0` 补齐，否则 C 侧 `trap_frame` 里
+  vector/error/rip 全部错位（有错误码的是 8/10/11/12/13/14/17/21/29/30）
+- 异常入口**不能假设栈是 16 字节对齐**：桩里先用 `andq $-16, %rsp` 再
+  `call trap_dispatch`，调用完用备份的 rsp 恢复
+- 内核不链接 libgcc：任何 64 位除法（`/`、`%`、`printf` 里的十进制）都会拉进
+  `__udivdi3` 导致链接失败。十进制用「乘 0xCCCCCCCCCCCCCCCD 取高半再右移 3」，
+  溢出的乘法判断用 `unsigned __int128`
+- `halt_forever` 必须标 `__attribute__((noreturn))`，否则 `kpanic` 报
+  `'noreturn' function does return`
+- 自检里写虚拟地址再读物理地址要落在**同一页内偏移**（第一版写了 +0 读了 +0x99，
+  断言直接抓到）；解除映射后如果该物理页将来仍是 RAM，记得把恒等映射恢复
+- TSS 的 `iomap_base` 设成 `sizeof(tss)`（越界）等于声明"没有 I/O 位图"，
+  否则 CPU 会去读一块并不存在的位图
+- **`switch_context` 的保存/恢复必须严格对称**：第一版只 `pushfq` 就换栈，
+  切回老任务时从栈上 pop 出 6 个垃圾值再 `ret`，直接 `#GP error=0`
+  （串口里 `ip=0x203723` 就是线索）。正确顺序是
+  `push rbx/rbp/r12/r13/r14/r15/rflags`，恢复按逆序
+- 新任务第一次从 `switch_context` 进入时是**普通 ret**，不是 `iret`，
+  所以它的 rflags 必须由 `task_create` 预置成 `0x202`（IF=1）；
+  否则任务一上手就关着中断，永远不会被 tick 抢占，整个系统卡死在第一个任务里
+- 任务栈布局要对齐：入口 `rsp % 16 == 8`（SysV），因此预置栈用 9 个 8 字节槽
+  （rflags + 6 寄存器 + rip + padding），少一个槽就会在 SSE/对齐指令上炸
+- IRQ 处理器里先 `pic_eoi` 再调度：调度会切走当前任务，
+  放后面会让 PIC 停在 in-service 状态挡住下一个 tick
+- 运行期不要用 64 位 `%`/`/`：调度的环形下标第一版写了 `(running + i) % count`，
+  会拉进 `__umoddi3`；改成 `index++ / if (index == count) index = 0`
+- **切 CR3 之后不能再碰内核堆栈**：内核任务栈在 0x40000000（只有内核页表映射），
+  所以 `user_enter` 必须先把 iret 帧搭在恒等映射区的 rsp0 栈上，再 `mov cr3` + `iretq`
+- 用户映射要求**整条页表路径都带 USER 位**：`paging_map` 第一版只给新建的中间表
+  设 U，遇到已存在的 PDPT/PD 项（从恒等大页拆出来的）就不补，结果 ring3 一取指
+  就 #PF。修法是在 `next_table` 里对已有条目补 `PTE_USER`
+- `int 0x80` 接上系统调用后，原来的自检桩会带着未定义的 rax 触发，
+  可能误进 `sys_exit`。自检里必须显式把 rax 设成非法调用号
+- ring3 演示期间要 `scheduler_pause()`：任务调度还没保存每个任务的 CR3/rsp0，
+  切到内核线程会用到用户空间没映射的内核栈。进程级切换留到下一步
+- `ld` 的 `$^` 会把链接脚本也算进输入，必须显式列目标文件
+- 本机**没有 AArch64 交叉编译器**（无 clang、无 aarch64-*-gcc、无 ld.lld）：
+  AArch64 侧要跑 C 必须先补工具链（可从 Debian 镜像取 `gcc-14-aarch64-linux-gnu`
+  等 deb 解包到本地，参考此前 qemu/fastboot 的做法），x86_64 侧用主机 gcc 即可
+
+### 建议的迁移顺序
+
+1. ✅ x86_64 内存地基：Multiboot 内存图 → 帧分配器 → 页表 → 内核堆 → `kprintf`
+2. ✅ GDT/IDT/PIC：异常与中断向量就位，`kpanic` 接管 #PF/#GP/#DF，#DF 在 IST 栈上
+3. ✅ 定时器 + 调度：PIT 100 Hz 驱动 IRQ0，抢占式轮转 3 个内核线程（main + 2 worker）
+4. ✅ 进程地址空间 + ring3：独立 PML4、用户页 4 KiB、`iretq` 进 CPL=3，
+   `int 0x80` 完成 write/exit 并切回内核
+5. ⏭ **下一步：进程级调度**（每任务保存 CR3 + 独立 rsp0 栈 → 用户进程可被抢占），
+   然后是 fork/exec 语义、IPC
+6. x86_64：VFS + fd 表、Linux ABI（glibc 验收）
+7. AArch64：补交叉工具链后，把现有 `aarch64/` 的引导/MMU/DTB/帧缓冲/串口/PSCI
+   逻辑用 C 重写，再继续真机 bring-up
+8. 两边功能对齐后再删除 Rust 树
 
 ---
 
