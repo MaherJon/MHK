@@ -25,8 +25,11 @@ AARCH64_RUSTFLAGS := -C link-arg=-T$(AARCH64_LD)
 AARCH64_FEATURES ?=
 # 打包产物名（probe 镜像用 mhk-probe-boot.img，避免覆盖正式镜像）
 BOOT_OUT ?= mhk-boot.img
-# 真机 boot image 头版本：这台 LK 的 fastboot boot 只认 v2（dtb_size/dtb_addr）
-BOOT_HEADER_VERSION ?= 2
+# 真机 boot image 头版本：原厂镜像是 v0（设备树追加在内核段里，见下）
+BOOT_HEADER_VERSION ?= 0
+# 1 = 按原厂的 Image.gz-dtb 布局打包：内核段 = gzip(Image) + 裸 FDT。
+# 这台 msm8937 的 LK 解压 gzip 流后紧接着找 FDT 魔数，独立 dtb 段它不认。
+BOOT_APPEND_DTB ?= 1
 # 1 = dtb 段打包成 QCDT 表；默认按 AOSP 约定放裸 FDT
 BOOT_QCDT ?= 0
 # 真机打包用的原厂 boot.img（继承 page_size/地址/cmdline）与设备树
@@ -165,6 +168,7 @@ aarch64-bootimg:
 		--template $(abspath $(BOOT_TEMPLATE)) \
 		--dtb $(abspath $(BOOT_DTB)) \
 		--header-version $(BOOT_HEADER_VERSION) \
+		$(if $(filter 1,$(BOOT_APPEND_DTB)),--append-dtb,) \
 		$(if $(filter 1,$(BOOT_QCDT)),,--no-qcdt) \
 		--no-ramdisk \
 		--output $(abspath $(AARCH64_DIR)/target/$(BOOT_OUT))

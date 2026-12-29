@@ -395,6 +395,8 @@ struct Args {
     no_ramdisk: bool,
     /// 不要把裸 FDT 包成 QCDT（v2 头的 dtb 段按 AOSP 约定是裸设备树）
     no_qcdt: bool,
+    /// 按 Image.gz-dtb 打包：内核段 = gzip(Image) + 裸 FDT（本机原厂镜像的布局）
+    append_dtb: bool,
     /// 显式指定头版本（未给时沿用模板）
     header_version: Option<u32>,
 }
@@ -419,6 +421,7 @@ impl Default for Args {
             name: None,
             no_ramdisk: false,
             no_qcdt: false,
+            append_dtb: false,
             header_version: None,
         }
     }
@@ -450,6 +453,7 @@ fn parse_args() -> Result<Args, String> {
             "--ramdisk-offset" => args.ramdisk_offset = parse_hex(&value()?)?,
             "--no-ramdisk" => args.no_ramdisk = true,
             "--no-qcdt" => args.no_qcdt = true,
+            "--append-dtb" => args.append_dtb = true,
             "--tags-offset" => args.tags_offset = parse_hex(&value()?)?,
             "--dtb-offset" => args.dtb_offset = parse_hex(&value()?)?,
             "--page-size" => {
@@ -564,6 +568,27 @@ fn run(args: Args) -> Result<(), String> {
     }
     if image.dtb.is_empty() {
         return Err("缺少设备树：用 --dtb 指定，或用 --template 从原厂 boot.img 提取".into());
+    }
+    // Image.gz-dtb 布局（本机的原厂镜像就是这样）：内核段 = gzip(Image) + 裸 FDT，
+    // LK 解压完 gzip 流后紧接着找 FDT 魔数。这是 msm8937 这类老平台的标准做法，
+    // 独立 dtb 段（v2 头）或 QCDT 表都不是它们的默认路径。
+    if args.append_dtb {
+        if image.dtb.is_empty() {
+            return Err("--append-dtb 需要同时给 --dtb".into());
+        }
+        let mut kernel = gzip_stored(&image.kernel);
+        let gzip_len = kernel.len();
+        kernel.extend_from_slice(&image.dtb);
+        println!(
+            "内核段 = gzip({} B) + 裸 FDT({} B) = {} B",
+            gzip_len,
+            image.dtb.len(),
+            kernel.len()
+        );
+        image.kernel = kernel;
+        // 设备树已经在内核段里，不再单独放 dtb 段
+        image.dtb.clear();
+        image.dtb_addr = 0;
     }
     // 裸 FDT 包成 QCDT：`fastboot boot` 时高通 LK 只认这种表，塞裸 FDT 会报
     // “dtb not found”。拿不到 msm-id 的（比如 QEMU 的 DTB）就保持裸 FDT。
