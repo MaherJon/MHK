@@ -16,7 +16,12 @@ pub const HEIGHT: usize = 1280;
 
 /// 每像素字节数：4 = ARGB8888（MDP fbdev 常见），3 = RGB888（LK 早期 splash 常见）。
 ///
-/// 第一次上机如果画面被压扁/左右错位，把它改成 3 再试一次。
+/// 真机实测（2026-12-30）：探针按 4 字节写入 `0x00FF0000`，屏幕却出现
+/// 3 字节周期的蓝/黑/红条纹——说明这块面板是 **RGB888**，因此真机构建
+/// 打开 `fb-rgb888` 特性；默认的 4 留给 QEMU 与其它平台。
+#[cfg(feature = "fb-rgb888")]
+pub const BYTES_PER_PIXEL: usize = 3;
+#[cfg(not(feature = "fb-rgb888"))]
 pub const BYTES_PER_PIXEL: usize = 4;
 
 fn format_name(bpp: usize) -> &'static str {
@@ -40,6 +45,20 @@ impl Framebuffer {
     pub fn new(base: u64, size: u64, width: usize, height: usize, bpp: usize) -> Option<Self> {
         let stride = width * bpp;
         if size < (stride * height) as u64 || base == 0 {
+            return None;
+        }
+        Some(Framebuffer {
+            base: base as usize,
+            width,
+            height,
+            stride,
+            bpp,
+        })
+    }
+
+    /// 用一段物理区间构造帧缓冲，**stride 由调用方给出**（真机实测 2096，非 2160）。
+    pub fn with_stride(base: u64, size: u64, width: usize, height: usize, bpp: usize, stride: usize) -> Option<Self> {
+        if base == 0 || size < (stride * height) as u64 {
             return None;
         }
         Some(Framebuffer {
@@ -80,6 +99,15 @@ impl Framebuffer {
         for y in 0..self.height {
             for x in 0..self.width {
                 self.put_pixel(x, y, color);
+            }
+        }
+    }
+
+    /// 实心矩形（角标、色块用）。
+    pub fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: u32) {
+        for dy in 0..h {
+            for dx in 0..w {
+                self.put_pixel(x + dx, y + dy, color);
             }
         }
     }
@@ -126,9 +154,104 @@ impl Framebuffer {
     }
 }
 
+/// 在取存区内按字节区间刷色：用于「窗口」探针——把认定的那一帧单独染黑，
+/// 周围留白，屏幕上的白边就直接指出偏移猜得偏大还是偏小。
+pub fn paint_range(base: u64, offset: usize, length: usize, color: u32) {
+    if base == 0 {
+        return;
+    }
+    let b0 = (color & 0xff) as u8;
+    let b1 = ((color >> 8) & 0xff) as u8;
+    let b2 = ((color >> 16) & 0xff) as u8;
+    // SAFETY: 调用方给出的区间落在 splash 保留区内
+    unsafe {
+        let bytes = base as *mut u8;
+        let mut index = offset;
+        while index < offset + length {
+            core::ptr::write_volatile(bytes.add(index), b0);
+            if index + 1 < offset + length {
+                core::ptr::write_volatile(bytes.add(index + 1), b1);
+            }
+            if index + 2 < offset + length {
+                core::ptr::write_volatile(bytes.add(index + 2), b2);
+            }
+            index += 3;
+        }
+    }
+}
+
+/// 分区刷色：把整块取存区按等宽带子染色，用来反推「MDP 真正在扫哪一段」。
+///
+/// 真机实测（2026-12-30）：整块 20 MiB 刷纯色一定可见，但只刷开头 2.76 MiB
+/// （正好一帧）却完全不可见——说明扫描源在取存区内部有偏移，帧缓冲基址不是
+/// 取存区基址。屏幕上出现哪几种颜色、分界在哪，就能算出真实偏移。
+pub fn paint_bands(base: u64, colors: &[u32]) {
+    const BYTES: usize = 20 * 1024 * 1024;
+
+    if base == 0 || colors.is_empty() {
+        return;
+    }
+    // 带子按像素（3 字节）对齐，剩下的尾巴留黑
+    let band = (BYTES / colors.len()) / 3 * 3;
+    // SAFETY: 调用方传入的是设备树声明的 splash 保留区
+    unsafe {
+        let bytes = base as *mut u8;
+        for index in 0..BYTES {
+            core::ptr::write_volatile(bytes.add(index), 0);
+        }
+        for (slot, color) in colors.iter().enumerate() {
+            let b0 = (color & 0xff) as u8;
+            let b1 = ((color >> 8) & 0xff) as u8;
+            let b2 = ((color >> 16) & 0xff) as u8;
+            let start = slot * band;
+            let mut index = start;
+            while index + 3 <= start + band {
+                core::ptr::write_volatile(bytes.add(index), b0);
+                core::ptr::write_volatile(bytes.add(index + 1), b1);
+                core::ptr::write_volatile(bytes.add(index + 2), b2);
+                index += 3;
+            }
+        }
+    }
+}
+
+/// 阶段指示：把整块 splash 区刷成纯色。
+///
+/// 纯色与 stride 无关，所以即使还不知道面板的行对齐，也能可靠地"看到"
+/// 内核走到了哪一步——屏幕停在哪种颜色，就说明卡在那一步之后。
+/// 真机上这是没有工作串口时唯一的进度条。
+pub fn paint(base: u64, color: u32) {
+    const BYTES: usize = 20 * 1024 * 1024; /* splash 保留区实测大小 */
+
+    if base == 0 {
+        return;
+    }
+    // SAFETY: 调用方传入的是设备树里声明的 splash 保留区
+    unsafe {
+        if BYTES_PER_PIXEL == 4 {
+            let pixels = base as *mut u32;
+            for index in 0..BYTES / 4 {
+                core::ptr::write_volatile(pixels.add(index), color);
+            }
+        } else {
+            let bytes = base as *mut u8;
+            let b0 = (color & 0xff) as u8;
+            let b1 = ((color >> 8) & 0xff) as u8;
+            let b2 = ((color >> 16) & 0xff) as u8;
+            let mut index = 0;
+            while index + 3 <= BYTES {
+                core::ptr::write_volatile(bytes.add(index), b0);
+                core::ptr::write_volatile(bytes.add(index + 1), b1);
+                core::ptr::write_volatile(bytes.add(index + 2), b2);
+                index += 3;
+            }
+        }
+    }
+}
+
 /// 引导阶段的帧缓冲初始化：颜色过渡 + 进入文本模式，确认 MDP 真的在扫这块内存。
 pub fn bringup(base: u64, size: u64) {
-    let Some(mut fb) = Framebuffer::new(base, size, WIDTH, HEIGHT, BYTES_PER_PIXEL) else {
+    let Some(fb) = Framebuffer::new(base, size, WIDTH, HEIGHT, BYTES_PER_PIXEL) else {
         log::warn!(
             "fb: splash region {base:#x} + {} KiB 放不下 {WIDTH}x{HEIGHT} {}",
             size / 1024,
@@ -137,13 +260,13 @@ pub fn bringup(base: u64, size: u64) {
         return;
     };
 
-    // 先红后绿：屏幕上必然能看到变化，说明这块内存就是当前扫描源
-    fb.fill(0x00ff_0000);
-    fb.flush();
-    crate::arch::timer::busy_wait_ms(300);
-    fb.fill(0x0000_ff00);
-    fb.flush();
-    crate::arch::timer::busy_wait_ms(300);
+    // 先红后绿：屏幕上必然能看到变化，说明这块内存就是当前扫描源。
+    // 用 paint（整块 20 MiB）而不是 Framebuffer::fill：MDP 可能双缓冲扫描，
+    // 只覆盖前 2.7 MiB 的 fill 有概率落在当前没被扫描的那一半上。
+    paint(base, 0x00ff_0000);
+    crate::arch::timer::busy_wait_ms(400);
+    paint(base, 0x0000_ff00);
+    crate::arch::timer::busy_wait_ms(400);
 
     let stride = fb.stride();
     let console = TextConsole {

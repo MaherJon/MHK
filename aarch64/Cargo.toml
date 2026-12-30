@@ -13,8 +13,21 @@ default = []
 # 最小探针：只验证引导器是否把控制权交给了内核，3 秒后 PSCI 复位
 # （见 src/main.rs，用于区分「内核没跑起来」与「跑了但屏幕没亮」）
 probe = []
-# 真机串口后端：Qualcomm UART DM（0x078af000），沿用 LK 已初始化的 115200 8N1
+# 真机串口后端：Qualcomm UART DM (0x078af000)，沿用 LK 已初始化的 115200 8N1
 uart-dm = []
+# 面板是 RGB888（真机实测：按 4 字节写入会出现 3 字节周期的条纹）
+fb-rgb888 = []
+# 颜色标定：依次刷 8 个已知纯色（每种 1.2 s），最后 1 Hz 白闪 10 次后复位。
+# 用来钉死「写哪个值 → 面板显示什么颜色」，不碰设备树/MMU/串口
+calib = []
+# 分区探针：把 20 MiB 取存区切成 8 条等宽带子分别染色，反推 MDP 的扫描偏移
+bands = []
+# 画布探针：在认定的可见帧上画角标与文字，验证偏移与 stride
+canvas = []
+# 刻度尺探针：彩色带 + 每 256 KiB 一条白线，自带刻度，不依赖位置假设
+ruler = []
+# MDP 寄存器探针：从 MDSS SSPP 寄存器读出当前扫描用的帧缓冲地址与 stride
+mdpinfo = []
 
 [dependencies]
 log = { version = "0.4", default-features = false }
